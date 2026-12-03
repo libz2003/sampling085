@@ -1,6 +1,7 @@
 """Explicit unbiased n-action sampling for n=2,...,8. Python 3.9+, standard library."""
 import json
 import math
+import operator
 import random
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ class Component:
 class Sampler:
     """Action labels are original zero-based indices. Relative masses may be rational or decimal."""
 
-    def __init__(self, n, p, tables=DEFAULT_TABLES):
+    def __init__(self, n, p, tables=DEFAULT_TABLES, *, order=None):
         masses = [Fraction(str(value)) for value in p]
         total = sum(masses)
         if not masses or min(masses) < 0 or total <= 0:
@@ -30,7 +31,12 @@ class Sampler:
         if n not in range(2, 9):
             raise ValueError("Available sizes are n=2 through 8.")
         self.n = n
-        self.order = sorted(range(len(masses)), key=lambda i: (-masses[i], i))
+        if order is None:
+            self.order = sorted(range(len(masses)), key=lambda i: (-masses[i], i))
+        else:
+            self.order = list(map(operator.index, order))
+            if sorted(self.order) != list(range(len(masses))):
+                raise ValueError("order must be a permutation of the action IDs")
         probabilities = [masses[i] / total for i in self.order]
         data = json.loads(Path(tables).read_text(encoding="utf-8"))
         strategy = data["strategies"][str(n)]

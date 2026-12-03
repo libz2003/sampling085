@@ -23,7 +23,7 @@ build:
 	mkdir -p build
 build/tables.inc: reference/strategies.json tools/compile_tables.py | build
 	$(PYTHON) tools/compile_tables.py $< $@
-$(LIB): src/sampling085.cpp src/random.hpp include/sampling085.h build/tables.inc
+$(LIB): src/sampling085.cpp src/rank_lattice.hpp src/random.hpp include/sampling085.h build/tables.inc
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fPIC $(SHARED) $< -o $@
 build/benchmark: bench/benchmark.cpp src/random.hpp include/sampling085.h $(LIB)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -Lbuild -lsampling085 $(RPATH) $(MLP_FLAGS) -o $@

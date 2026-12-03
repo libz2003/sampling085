@@ -16,8 +16,8 @@ from branch_sampling import Sampler as Reference
 from sampling085 import Sampler
 
 
-def enumerate_law(n, p):
-    base = Reference(n, p)
+def enumerate_law(n, p, order=None):
+    base = Reference(n, p, order=order)
     laws = [defaultdict(lambda: [F(0)]*(n+1)) for _ in range(2)]
     for c in base.components:
         options = []
@@ -202,3 +202,158 @@ class SamplingTest(unittest.TestCase):
             self.assertEqual(s.query([1,0]),(0.,(0.,0.)))
             with self.assertRaises(ValueError):
                 s.draw("X")
+
+
+class KnownOrderTest(unittest.TestCase):
+    def test_all_tuples_and_variance_in_value_order(self):
+        p, order, f = [6, 3, 1], [2, 0, 1], [2, -1, 5]
+        mean = sum(v * mass for v, mass in zip(f, p)) / sum(p)
+        variance = sum(mass * (v - mean)**2 for v, mass in zip(f, p)) / sum(p)
+        for n in range(2, 9):
+            laws = enumerate_law(n, p, order)
+            with self.subTest(n=n), Sampler(n, 489) as s:
+                s.prepare(p, order=order)
+                for mode, law in zip(("C","D"), laws):
+                    total = var = 0.
+                    weighted = [0.]*len(p)
+                    first = [0.]*len(p)
+                    for a in product(range(len(p)), repeat=n):
+                        q, w = s.query(a, mode)
+                        if a not in law:
+                            self.assertEqual((q,w), (0., (0.,)*n))
+                            continue
+                        ref = law[a]
+                        self.assertTrue(isclose(q,float(ref[0]),rel_tol=4e-12))
+                        for j,i in enumerate(a):
+                            self.assertAlmostEqual(w[j],float(ref[j+1]/ref[0]),places=12)
+                            weighted[i] += q*w[j]
+                        first[a[0]] += q
+                        total += q
+                        var += q*(sum(v*f[i] for v,i in zip(w,a))-mean)**2
+                    self.assertAlmostEqual(total,1.)
+                    self.assertLessEqual(var,variance*s.bound(mode)+1e-13)
+                    for i,mass in enumerate(p):
+                        self.assertAlmostEqual(weighted[i],mass/sum(p))
+                        if mode=="D":
+                            self.assertAlmostEqual(first[i],mass/sum(p))
+                    for _ in range(16):
+                        a,w=s.draw(mode)
+                        self.assertIn(a,law)
+                        self.assertEqual(s.query(a,mode)[1],w)
+                a,w=s.draw_given_first(2)
+                self.assertEqual(a[0],2)
+                self.assertEqual(w,s.query(a,"D")[1])
+
+    def test_order_validation_and_legacy_equivalence(self):
+        p = [0, 2, 2, 5, 1]
+        descending = array("i",[3,1,2,4,0])
+        for n in (1,2,5,8,17):
+            with Sampler(n,17) as a, Sampler(n,17) as b:
+                for mode in ("C","D"):
+                    self.assertEqual(a.step(p,mode,order=descending),b.prepare(p).draw(mode))
+                for bad in ([3,1,2,4],[3,1,2,4,4],[3,1,2,4,5],[3,1,2,4,-1],
+                            [3,1,2.,4,0],[3,1,2,4,2**45]):
+                    with self.assertRaises(ValueError):
+                        a.step(p,order=bad)
+                    with self.assertRaises(ValueError):
+                        a.draw()
+                a.prepare(p,order=(i for i in [0,1,2,3,4]))
+                self.assertNotIn(0,a.draw("D")[0])
+                with self.assertRaises(ValueError):
+                    a.draw_given_first(0)
+
+    def test_equal_probabilities_arbitrary_values_general_rule(self):
+        p,order,f = [1,1,1],[1,2,0],[-2,7,3]
+        mean=sum(f)/3
+        variance=sum((v-mean)**2 for v in f)/3
+        for n in (1,2,9):
+            with Sampler(n,136) as s:
+                s.prepare(p,order=order)
+                for mode in ("C","D"):
+                    total=mean_y=var=0.
+                    first=[0.]*3
+                    for a in product(range(3),repeat=n):
+                        prob,w=s.query(a,mode)
+                        est=sum(f[i]*v for i,v in zip(a,w))
+                        total+=prob
+                        mean_y+=prob*est
+                        var+=prob*(est-mean)**2
+                        first[a[0]]+=prob
+                    self.assertAlmostEqual(total,1)
+                    self.assertAlmostEqual(mean_y,mean)
+                    self.assertLessEqual(var,variance*s.bound(mode)+1e-12)
+                    if mode=="D":
+                        for value in first:
+                            self.assertAlmostEqual(value,1/3)
+
+    def test_tiny_interior_action_crossing_half(self):
+        tiny=F(1,2**149)
+        order=[0,1,2]
+        for n in (1,2,3,4,5,6,7,8,9,16):
+            with self.subTest(n=n),Sampler(n,57) as s:
+                s.prepare([1,float(tiny),1],order=order)
+                for _ in range(10):
+                    a,w=s.draw_given_first(1)
+                    self.assertEqual(a[0],1)
+                    q,z=s.query(a,"D")
+                    self.assertGreater(q,0)
+                    self.assertEqual(w,z)
+                if n<=8:
+                    first=sum(s.query((1,)+tail,"D")[0] for tail in product(range(3),repeat=n-1))
+                    self.assertTrue(isclose(first,float(tiny/(2+tiny)),rel_tol=5e-12))
+                if n in (2,4,8):
+                    ref=Reference(n,[1,tiny,1],order=order)
+                    # The middle action straddles the 1/2 grid knot.
+                    for a in [(1,)+(0,)*(n//2)+(2,)*(n-1-n//2),s.draw_given_first(1)[0]]:
+                        q,w=s.query(a)
+                        expected,weights=ref.tuple_rule(a)
+                        self.assertTrue(isclose(q,float(expected),rel_tol=5e-12))
+                        if expected:
+                            for u,v in zip(w,weights):
+                                self.assertAlmostEqual(u,float(v),places=12)
+                if n==1:
+                    self.assertTrue(isclose(s.query((1,))[0],float(tiny/(2+tiny)),rel_tol=1e-14))
+
+    def test_two_very_different_scales_and_rebinding(self):
+        # The sum mixes an extreme normal float with the smallest subnormal.
+        from struct import unpack
+        largest=unpack(">f",bytes.fromhex("7f7fffff"))[0]
+        p=array("f",[largest,0,2.**-149,largest,2.**-90])
+        with Sampler(2,7) as s:
+            s.prepare(p,order=range(len(p)))
+            rare=sum(s.query((2,j),"D")[0] for j in range(len(p)))
+            self.assertTrue(isclose(rare,p[2]/sum(p),rel_tol=4e-12))
+            self.assertEqual(s.query((1,2),"D"),(0.,(0.,0.)))
+            self.assertEqual(s.draw_given_first(2)[0][0],2)
+            self.assertTrue(all(i in (0,1) for i in s.step([3,2],"D")[0]))
+            s.prepare(p,order=range(len(p)))
+            self.assertEqual(s.draw_given_first(4)[0][0],4)
+
+    def test_posterior_when_tuple_probability_underflows(self):
+        ref = Reference(8,[1])
+        component=ref.components[0]
+        cells=component.rows[0][1]
+        grid=2**18
+        midpoints=[round(F(component.edges[j]+component.edges[j+1],
+                           2*component.edges[-1])*grid) for j in cells]
+        masses=[]
+        prev=0
+        for mid in midpoints:
+            masses.extend([F(mid-prev,grid),F(1,2**149)])
+            prev=mid
+        masses.append(F(grid-prev,grid))
+        order=list(range(len(masses)))
+        a=tuple(range(1,len(masses),2))
+        q_ref,w_ref=Reference(8,masses,order=order).tuple_rule(a)
+        self.assertGreater(q_ref,0)
+        self.assertEqual(float(q_ref),0)
+        with Sampler(8,19) as s:
+            s.prepare([float(x) for x in masses],order=order)
+            for mode in ("C","D"):
+                q,w=s.query(a,mode)
+                self.assertEqual(q,0)
+                self.assertAlmostEqual(sum(w),1.)
+                self.assertTrue(all(0<v<1 for v in w))
+                if mode=="C":
+                    for u,v in zip(w,w_ref):
+                        self.assertAlmostEqual(u,float(v),places=12)

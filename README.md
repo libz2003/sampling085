@@ -4,7 +4,7 @@ Obtain a weighted group of actions from one discrete policy evaluation. The nati
 
 - **C** uses the fixed-budget strategy for the requested number of slots.
 - **D** draws the first action from the policy `p`. The first action can also be supplied by an environment or a policy runner.
-- A fresh `p` is allowed at each state. Actions can repeat. Index zero refers to the first element of the input vector. Equal masses retain their input order in the descending probability ranking.
+- A fresh `p` and an optional value ranking are allowed at each state. Actions can repeat. IDs are zero-based indices into the original probability vector. By default, the sampler ranks by descending mass and breaks ties by input order.
 
 ## Build and run
 
@@ -34,9 +34,31 @@ With PyTorch, pass `p.detach().contiguous().numpy()` for a one-dimensional float
 
 If the caller fixes the first action, `draw_given_first` samples the remaining slots conditionally and returns the ordinary D weights. Averaging these draws over a first action with law `p` recovers the unconditional D estimator. A single prescribed first action generally has a different conditional mean. A group's D joint probability can be queried with `query`. Divide by the normalized mass of its first action to obtain the conditional probability given that action.
 
+## When the ranking of f is known
+
+Pass `order=[σ[0], …, σ[M-1]]` to `step` or `prepare`, with the action of highest target value first. Keep `p` in its original action-ID order. Supply every action ID once, including zero-mass actions. Equal target values may appear in either order. A writable, contiguous int32 buffer lets Python pass a precomputed ranking directly to the native sampler.
+
+```python
+from sampling085 import Sampler
+
+p = [0.6, 0.3, 0.1]
+order = [2, 0, 1]  # f(2) >= f(0) >= f(1)
+with Sampler(2, seed=17) as s:
+    actions, weights = s.step(p, mode="C", order=order)
+    s.prepare(p, order=order)
+    actions, weights = s.draw("D")          # first action has law p
+    actions, weights = s.draw_given_first(2)
+```
+
+The C entry points are `s85_prepare_ranked` and `s85_step_ranked`. After preparation, the existing draw, query and conditional-first calls use the supplied ranking. Preparing a new policy without `order` restores the default.
+
+**Why the same bounds apply.** Assign consecutive intervals to the labels in the supplied order, giving action i an interval of length p[i]. For U uniform on [0,1), the resulting action has law p. The step function F(U) equal to f(i) on interval i is decreasing whenever the supplied ranking is correct. Its variance is precisely the policy variance of f. The table certificates and the Fisher-strata proof bound the estimator for every decreasing step function on the interval, for every set of cut points. Consequently every upper bound below applies to the ranked interface, even when probability order and value order disagree. The expected weighted mass of each interval equals its length for *any* fixed ranking, which gives unbiasedness for every test function. D's first-action law p also holds for every ranking.
+
+For p=(0.6,0.3,0.1), f=(2,-1,5) and n=2, summing over all nine ordered action pairs gives variance ratios 0.21582 for ranked C and 0.19178 for ranked D. With the default probability ranking the same two ratios are 0.47141 and 0.45323. IID averaging gives 0.5.
+
 ## Implemented bounds
 
-The theoretical conditions are unbiasedness for every real function and a variance bound for deterministic functions ordered by policy probability. Specifically, if `p[i] >= p[j]` implies `f[i] >= f[j]`, then the estimator has variance at most the listed constant times the policy variance of `f`. The entries are constructive upper bounds. The coefficient of the 0.85 sampling family depends on the slot count.
+The theoretical conditions are unbiasedness for every real function and a variance bound for deterministic functions monotone in the prepared action order. With a known value ranking, `f[order[0]] >= … >= f[order[M-1]]` is sufficient. The estimator has variance at most the listed constant times the policy variance of `f`. The entries are constructive upper bounds. The coefficient of the 0.85 sampling family depends on the slot count.
 
 | Slots | C upper bound | D upper bound |
 |---:|---:|---:|
@@ -54,7 +76,7 @@ Here `b(k) = sin²(π/(2k))`. The equal upper bounds in the table follow from a 
 
 ### How C and D work for 2–8 slots
 
-The integer parameters and the original arbitrary-precision Python reference for the C strategy are under [reference](reference/). Each mixture component picks a row and its reflection. A row has one cell and one positive weight per slot, with weights summing to one. Jitter is uniform and independent inside the selected cells. Action intervals in the sorted policy CDF turn jitters into labels. Cell lengths are the expected total weight assigned to those cells. As a result, each component reproduces the target probability measure in expectation. The returned slot weights are the conditional mean of the row weights given all the output labels.
+The integer parameters and the original arbitrary-precision Python reference for the C strategy are under [reference](reference/). Each mixture component picks a row and its reflection. A row has one cell and one positive weight per slot, with weights summing to one. Jitter is uniform and independent inside the selected cells. Action intervals in the chosen order turn jitters into labels. Cell lengths are the expected total weight assigned to those cells. As a result, each component reproduces the target probability measure in expectation. The returned slot weights are the conditional mean of the row weights given all the output labels.
 
 For D, start with the same latent row and samples. Choose a slot K with probabilities equal to its row weights and rotate the tuple cyclically until K is first. The rotated raw estimate is the same scalar on every realization. For every label i, the probability of selecting i as the first equals its expected total raw weight, which is p[i]. Conditional expectation given the rotated labels preserves unbiasedness and can only reduce variance. This proves the stated D upper bound for each n.
 
@@ -66,8 +88,8 @@ For an output tuple a, a row r and rotation k contribute probability proportiona
 
 - **Two slots.** Each mixture component stores rectangular prefix sums of grid-cell masses. C uses mass and first weighted mass. D uses the size-biased, rotated mass and the corresponding first weighted mass, including the squared anchor weights. Prefix sums and their rectangular differences use unsigned 128-bit integers. Only covered rectangles are converted to double. Two action intervals have at most nine rectangular overlap pieces.
 - **Three to eight slots.** Each slot has an index from a grid cell to the rows containing it. Find each label's consecutive range of overlapping cells and enumerate the shortest candidate list. Check other slots only in these rows. D sums over cyclic rotations. Storage grows with the parameter rows and slots. There is no dense n-dimensional tensor or table over action tuples.
-- **A changed policy.** Positive actions are sorted once and a CDF is built. Smaller policies use comparison sorting on packed keys. At 64 or more positive actions, a stable radix sort uses up to four byte passes on the float32 keys, giving O(M) preparation time for large policies. Jitter-to-action lookup is logarithmic. The higher-dimensional candidate lists cost more when an action covers many cells. A concentrated policy can therefore take longer for the same M.
-- **Precision.** The mathematical certificate uses rational arithmetic. The runtime normalizes the supplied float32 masses, builds the CDF from the rare end in double precision, and accumulates posterior contributions in double. A floating-point evaluation agrees up to roundoff. For very large n, an individual joint probability returned by the general rule can underflow even though its fixed slot weights remain available. A dense action domain or additional stochastic rollout noise requires separate analysis to relate these bounds to returns.
+- **A changed policy.** A supplied permutation is validated and traversed in O(M). The default constructs the order by sorting positive actions. Smaller policies use comparison sorting on packed keys. At 64 or more positive actions, a stable radix sort uses up to four byte passes on the float32 keys, giving O(M) preparation time for large policies. Jitter-to-action lookup is logarithmic. The higher-dimensional candidate lists cost more when an action covers many cells. A concentrated policy can therefore take longer for the same M.
+- **Precision.** The mathematical certificate uses rational arithmetic. The default builds the CDF from the low-probability end in double precision. A supplied order can place a float32 subnormal mass between two large intervals. When double endpoints would give an inaccurate interval width, the ranked path constructs a common integer lattice for the policy and the grid, samples integer positions, and converts interval differences to double for posterior weights. Scaled accumulation retains the conditional weights even when a possible tuple’s joint probability rounds to zero. Slot weights and reported probabilities are floating-point outputs. A dense action domain or additional stochastic rollout noise requires separate analysis to relate these bounds to returns.
 
 ### General n
 
@@ -95,4 +117,4 @@ To reproduce the committed measurements, export `VECLIB_MAXIMUM_THREADS=1`, `OPE
 
 ## Verification
 
-`make certify` verifies all seven parameter tables with integer and rational arithmetic. `make test` checks the compiled C and D tuple probabilities and every conditional slot weight against independent rational enumeration of every tuple on a three-action policy at each n=2..8. It also checks the D first marginal, the conditional generator given an external first action, unbiased label masses, general budgets, ties, zero masses, float32 subnormal tails and sampler reuse.
+`make certify` verifies all seven parameter tables with integer and rational arithmetic. `make test` checks the compiled C and D tuple probabilities and every conditional slot weight against independent rational enumeration of every tuple on a three-action policy at each n=2..8. It also checks the D first marginal, the conditional generator given an external first action, unbiased label masses, general budgets, ties, zero masses, float32 subnormal tails and sampler reuse. The ranked tests additionally enumerate tuples for scrambled value order, exercise equal probabilities with distinct values, and check tiny interior actions and representable posteriors for joint probabilities below the double range.

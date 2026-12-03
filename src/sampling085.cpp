@@ -1,5 +1,6 @@
 #include "sampling085.h"
 #include "random.hpp"
+#include "rank_lattice.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -13,6 +14,8 @@
 
 namespace {
 using sampling085::Random;
+using sampling085::RankInt;
+using sampling085::RankLattice;
 using Wide = __uint128_t;
 constexpr int NMAX = 8;
 constexpr uint64_t MIX = 1000000000ULL, ROW = 10000000000000ULL, WEIGHT = 10000000000ULL;
@@ -71,14 +74,24 @@ struct Policy {
     std::vector<double> ends;
     std::vector<Interval> by_id;
     bool ready = false;
-    bool prepare(const float *p, int m) {
+    bool needs_lattice = false;
+    std::vector<uint8_t> seen;
+    bool prepare(const float *p, int m, const int32_t *order) {
         ready = false;
         if (!p || m <= 0)
             return false;
         sorted.clear();
         sorted.reserve(m);
         by_id.assign(m, {0, 0});
-        for (int i = m - 1; i >= 0; --i) {
+        if (order)
+            seen.assign(m, 0);
+        for (int k = m - 1; k >= 0; --k) {
+            const int i = order ? order[k] : k;
+            if (order) {
+                if (i < 0 || i >= m || seen[i])
+                    return false;
+                seen[i] = 1;
+            }
             if (!std::isfinite(p[i]) || p[i] < 0)
                 return false;
             if (p[i] > 0) {
@@ -94,7 +107,9 @@ struct Policy {
             return false;
         // Work in the tail coordinate 1-x. Summing small masses first retains
         // positive float32 tails even when 1-p would round to one.
-        sort_masses();
+        if (!order)
+            sort_masses();
+        needs_lattice = false;
         ends.resize(sorted.size());
         double total = 0;
         for (size_t i = 0; i < sorted.size(); ++i)
@@ -102,7 +117,15 @@ struct Policy {
         double lo = 0;
         for (size_t i = 0; i < sorted.size(); ++i) {
             ends[i] /= total;
-            by_id[id(sorted[i])] = {lo, ends[i]};
+            const int label = id(sorted[i]);
+            by_id[label] = {lo, ends[i]};
+            // A supplied rank may place a tiny positive mass between large ones.
+            // Switch before double rounding materially changes that interval.
+            if (order && !needs_lattice) {
+                const double width = p[label] / total;
+                needs_lattice =
+                    width < 0x1p-25 * lo || std::abs((ends[i] - lo) - width) > 1e-12 * width;
+            }
             lo = ends[i];
         }
         return ready = true;
@@ -121,17 +144,23 @@ struct Span {
         return cell == lo ? left : cell == hi ? right : 1;
     }
 };
-static int cell_at(const std::vector<double> &edges, double x) {
+template <class T> static int cell_at(const std::vector<T> &edges, const T &x) {
     return int(std::upper_bound(edges.begin() + 1, edges.end(), x) - edges.begin()) - 1;
 }
-static Span span(const std::vector<double> &edges, Interval a) {
-    const int lo = cell_at(edges, a.lo);
-    const int hi = int(std::lower_bound(edges.begin() + 1, edges.end(), a.hi) - edges.begin()) - 1;
-    const double width = edges[lo + 1] - edges[lo];
+static double magnitude(double x) {
+    return x;
+}
+static double magnitude(const RankInt &x) {
+    return x.value();
+}
+template <class T> static Span span(const std::vector<T> &edges, const T &left, const T &right) {
+    const int lo = cell_at(edges, left);
+    const int hi = int(std::lower_bound(edges.begin() + 1, edges.end(), right) - edges.begin()) - 1;
+    const double width = magnitude(edges[lo + 1] - edges[lo]);
     if (lo == hi)
-        return {lo, hi, (a.hi - a.lo) / width, 0};
-    return {lo, hi, (edges[lo + 1] - a.lo) / width,
-            (a.hi - edges[hi]) / (edges[hi + 1] - edges[hi])};
+        return {lo, hi, magnitude(right - left) / width, 0};
+    return {lo, hi, magnitude(edges[lo + 1] - left) / width,
+            magnitude(right - edges[hi]) / magnitude(edges[hi + 1] - edges[hi])};
 }
 struct Band {
     int lo, end;
@@ -188,6 +217,7 @@ struct Component {
     std::vector<OrientedRow> rows;
     std::vector<uint64_t> row_ends;
     std::vector<double> edges;
+    std::vector<Wide> numerators;
     std::vector<std::vector<Anchor>> anchors;
     std::array<Posting, NMAX> lists;
     // Probability and first weighted mass, for C and first-marginal D respectively.
@@ -227,8 +257,11 @@ struct Component {
         }
         edges.push_back(0);
         Wide cumulative = 0, denom = Wide(2) * ROW * WEIGHT;
-        for (auto value : cell_mass)
-            edges.push_back(double(cumulative += value) / double(denom));
+        numerators.push_back(0);
+        for (auto value : cell_mass) {
+            numerators.push_back(cumulative += value);
+            edges.push_back(double(cumulative) / double(denom));
+        }
         assert(cumulative == denom && total == 2 * ROW);
         if (n == 2) {
             for (auto &p : prefix)
@@ -251,8 +284,8 @@ struct Component {
         return int(std::upper_bound(row_ends.begin(), row_ends.end(), rng.below(2 * ROW)) -
                    row_ends.begin());
     }
-    Anchor draw_anchor(Random &rng, double position) const {
-        const auto &list = anchors[cell_at(edges, position)];
+    Anchor draw_anchor(Random &rng, int cell) const {
+        const auto &list = anchors[cell];
         double pick = rng.between(0, list.back().end);
         return *std::upper_bound(list.begin(), list.end(), pick,
                                  [](double x, const Anchor &a) { return x < a.end; });
@@ -272,7 +305,8 @@ struct Component {
         q += p * scale;
         w[0] += first * (scale / WEIGHT);
     }
-    void tuple_query(const Span *s, bool anchored, double &q, double *w) const {
+    template <bool Scale>
+    void tuple_query(const Span *s, bool anchored, double &q, double *w, int &scale) const {
         const double mixture = double(mix) / MIX;
         // Rotate the raw tuple so the size-biased slot is first. Outside D only
         // rotation zero occurs. The narrowest posting list determines the candidates.
@@ -298,12 +332,30 @@ struct Component {
             for (int i = first; i < last; ++i) {
                 const auto &row = rows[lists[best].ids[i]];
                 double mass = row.prob * mixture * (anchored ? row.weight[start] : 1);
+                int exponent = 0;
                 for (int t = 0; t < n; ++t) {
-                    mass *= s[t].at(row.cell[slots[t]]);
+                    const double h = s[t].at(row.cell[slots[t]]);
+                    if constexpr (Scale) {
+                        int e;
+                        mass *= std::frexp(h, &e);
+                        exponent += e;
+                    } else
+                        mass *= h;
                     if (mass == 0)
                         break;
                 }
                 if (mass) {
+                    // Distinct tiny interior actions can have a joint probability
+                    // below DBL_MIN. Keep posterior sums on a common power of two.
+                    if constexpr (Scale) {
+                        if (q == 0 || exponent > scale) {
+                            q = std::ldexp(q, scale - exponent);
+                            for (int t = 0; t < n; ++t)
+                                w[t] = std::ldexp(w[t], scale - exponent);
+                            scale = exponent;
+                        }
+                        mass = std::ldexp(mass, exponent - scale);
+                    }
                     q += mass;
                     for (int t = 0; t < n; ++t)
                         w[t] += mass * row.weight[slots[t]];
@@ -330,28 +382,41 @@ struct Table {
         }
         return parts.back();
     }
-    double query(const Policy &p, const int32_t *actions, bool anchored, double *weights) const {
+    template <bool Exact>
+    bool query(const Policy &p, const RankLattice *exact, const int32_t *actions, bool anchored,
+               double *weights, double *prob = nullptr) const {
         const int n = parts[0].n;
         std::fill_n(weights, n, 0.0);
         double q = 0;
-        for (const auto &c : parts) {
+        int scale = 0;
+        for (size_t b = 0; b < parts.size(); ++b) {
+            const auto &c = parts[b];
             Span s[NMAX];
-            for (int t = 0; t < n; ++t)
-                s[t] = span(c.edges, p.by_id[actions[t]]);
+            for (int t = 0; t < n; ++t) {
+                if constexpr (Exact) {
+                    const int k = exact->rank_by_id[actions[t]];
+                    s[t] = span(exact->grids[b], exact->ends[k], exact->ends[k + 1]);
+                } else {
+                    const auto x = p.by_id[actions[t]];
+                    s[t] = span(c.edges, x.lo, x.hi);
+                }
+            }
             if (n == 2)
                 c.pair_query(s, anchored, q, weights);
             else
-                c.tuple_query(s, anchored, q, weights);
+                c.tuple_query<Exact>(s, anchored, q, weights, scale);
         }
-        if (q > 0) {
-            if (n == 2) {
-                weights[0] = std::clamp(weights[0] / q, 0.0, 1.0);
-                weights[1] = 1 - weights[0];
-            } else
-                for (int t = 0; t < n; ++t)
-                    weights[t] /= q;
-        }
-        return q;
+        if (prob)
+            *prob = Exact ? std::ldexp(q, scale) : q;
+        if (q == 0)
+            return false;
+        if (n == 2) {
+            weights[0] = std::clamp(weights[0] / q, 0.0, 1.0);
+            weights[1] = 1 - weights[0];
+        } else
+            for (int t = 0; t < n; ++t)
+                weights[t] /= q;
+        return true;
     }
 };
 template <int N> const Table *fixed() {
@@ -403,6 +468,7 @@ struct s85_sampler {
     int n;
     Random rng;
     Policy policy;
+    std::unique_ptr<RankLattice> lattice;
     const Table *table;
     std::vector<double> edges_c, edges_d;
     explicit s85_sampler(int count, uint64_t seed) : n(count), rng{seed}, table(fixed_table(n)) {
@@ -411,6 +477,56 @@ struct s85_sampler {
             if (n > 1)
                 edges_d = fisher_edges(n - 1);
         }
+    }
+    bool prepare(const float *p, int m, const int32_t *order) {
+        if (!policy.prepare(p, m, order))
+            return false;
+        if (!policy.needs_lattice) {
+            lattice.reset();
+            return true;
+        }
+        if (!lattice)
+            lattice = std::make_unique<RankLattice>();
+        // A certified table has integer knots over 2*ROW*WEIGHT. For a Fisher
+        // grid accepted by create(), every double knot is a multiple of 2^-120.
+        const Wide denominator = table ? Wide(2) * ROW * WEIGHT : Wide(1) << 120;
+        lattice->prepare(
+            p, m, int(policy.sorted.size()), [&](int i) { return Policy::id(policy.sorted[i]); },
+            denominator);
+        if (table) {
+            lattice->grids.resize(table->parts.size());
+            for (size_t b = 0; b < table->parts.size(); ++b) {
+                const auto &nums = table->parts[b].numerators;
+                lattice->set_grid(b, nums.size(), [&](size_t j) { return nums[j]; });
+            }
+        } else {
+            lattice->grids.resize(n > 1 ? 2 : 1);
+            for (size_t b = 0; b < lattice->grids.size(); ++b) {
+                const auto &e = b ? edges_d : edges_c;
+                lattice->set_grid(b, e.size(),
+                                  [&](size_t j) { return Wide(std::ldexp(e[j], 120)); });
+            }
+        }
+        return true;
+    }
+    bool positive(int i) const {
+        if (lattice)
+            return lattice->rank_by_id[i] >= 0;
+        return policy.by_id[i].lo < policy.by_id[i].hi;
+    }
+    int precise_label(const RankInt &position) const {
+        return Policy::id(policy.sorted[lattice->rank(position)]);
+    }
+    int sample_cell(const std::vector<double> &edges, size_t grid, int cell) {
+        if (lattice) {
+            const auto &g = lattice->grids[grid];
+            return precise_label(RankInt::between(rng, g[cell], g[cell + 1]));
+        }
+        return policy.label(rng.between(edges[cell], edges[cell + 1]));
+    }
+    bool table_query(const int32_t *a, bool anchored, double *w, double *q = nullptr) const {
+        return lattice ? table->query<true>(policy, lattice.get(), a, anchored, w, q)
+                       : table->query<false>(policy, nullptr, a, anchored, w, q);
     }
     void fisher(s85_mode mode, int32_t forced, int32_t *a, double *w, const int32_t *query,
                 double *prob) {
@@ -423,9 +539,12 @@ struct s85_sampler {
             w[0] = alpha;
             if (query) {
                 auto x = policy.by_id[query[0]];
-                q = x.hi - x.lo;
-            } else
-                a[0] = forced >= 0 ? forced : policy.label(rng.unit());
+                q = lattice ? lattice->probability(query[0]) : x.hi - x.lo;
+            } else if (forced >= 0)
+                a[0] = forced;
+            else
+                a[0] =
+                    lattice ? precise_label(lattice->position(rng, -1)) : policy.label(rng.unit());
         }
         for (int t = anchored ? 1 : 0; t < n; ++t) {
             const int j = n - 1 - t; // reverse from CDF coordinates to tail coordinates
@@ -434,13 +553,15 @@ struct s85_sampler {
             if (query) {
                 const auto x = policy.by_id[query[t]];
                 const double overlap = std::min(hi, x.hi) - std::max(lo, x.lo);
-                if (overlap <= 0) {
+                const double fraction =
+                    lattice ? lattice->overlap(anchored ? 1 : 0, j, query[t]) : overlap / width;
+                if (fraction <= 0) {
                     possible = false;
                     break;
                 }
-                q *= overlap / width;
+                q *= fraction;
             } else
-                a[t] = forced >= 0 && n == 1 ? forced : policy.label(rng.between(lo, hi));
+                a[t] = forced >= 0 && n == 1 ? forced : sample_cell(e, anchored ? 1 : 0, j);
         }
         if (!possible) {
             q = 0;
@@ -456,16 +577,25 @@ struct s85_sampler {
         }
         const bool anchored = mode == S85_D;
         const auto &c = table->choose(rng);
+        const size_t grid = size_t(&c - table->parts.data());
         int start = 0, row;
         if (anchored) {
-            double pos;
-            if (forced >= 0) {
-                auto x = policy.by_id[forced];
-                pos = rng.between(x.lo, x.hi);
-            } else
-                pos = rng.unit();
-            a[0] = forced >= 0 ? forced : policy.label(pos);
-            const Anchor anchor = c.draw_anchor(rng, pos);
+            int cell;
+            if (lattice) {
+                const auto pos = lattice->position(rng, forced);
+                a[0] = forced >= 0 ? forced : precise_label(pos);
+                cell = cell_at(lattice->grids[grid], pos);
+            } else {
+                double pos;
+                if (forced >= 0) {
+                    auto x = policy.by_id[forced];
+                    pos = rng.between(x.lo, x.hi);
+                } else
+                    pos = rng.unit();
+                a[0] = forced >= 0 ? forced : policy.label(pos);
+                cell = cell_at(c.edges, pos);
+            }
+            const Anchor anchor = c.draw_anchor(rng, cell);
             row = anchor.row;
             start = anchor.slot;
         } else
@@ -475,9 +605,9 @@ struct s85_sampler {
             if (slot >= n)
                 slot -= n;
             const int j = c.rows[row].cell[slot];
-            a[t] = policy.label(rng.between(c.edges[j], c.edges[j + 1]));
+            a[t] = sample_cell(c.edges, grid, j);
         }
-        return table->query(policy, a, anchored, w) > 0 ? 0 : -1;
+        return table_query(a, anchored, w) ? 0 : -1;
     }
 };
 extern "C" {
@@ -499,15 +629,26 @@ s85_sampler *s85_create(int n, uint64_t seed) {
 void s85_destroy(s85_sampler *s) {
     delete s;
 }
-int s85_prepare(s85_sampler *s, const float *p, int m) {
+static int prepare_order(s85_sampler *s, const float *p, int m, const int32_t *order) {
     if (!s)
         return -1;
     try {
-        return s->policy.prepare(p, m) ? 0 : -1;
+        return s->prepare(p, m, order) ? 0 : -1;
     } catch (...) {
         s->policy.ready = false;
         return -1;
     }
+}
+int s85_prepare(s85_sampler *s, const float *p, int m) {
+    return prepare_order(s, p, m, nullptr);
+}
+int s85_prepare_ranked(s85_sampler *s, const float *p, int m, const int32_t *order) {
+    if (!order) {
+        if (s)
+            s->policy.ready = false;
+        return -1;
+    }
+    return prepare_order(s, p, m, order);
 }
 int s85_draw(s85_sampler *s, s85_mode mode, int32_t *actions, double *weights) {
     if (!s || !s->policy.ready || !valid_mode(mode) || !actions || !weights)
@@ -519,11 +660,16 @@ int s85_step(s85_sampler *s, const float *p, int m, s85_mode mode, int32_t *a, d
         return -1;
     return s85_draw(s, mode, a, w);
 }
+int s85_step_ranked(s85_sampler *s, const float *p, int m, const int32_t *order, s85_mode mode,
+                    int32_t *a, double *w) {
+    if (s85_prepare_ranked(s, p, m, order))
+        return -1;
+    return s85_draw(s, mode, a, w);
+}
 int s85_draw_given_first(s85_sampler *s, int32_t first, int32_t *a, double *w) {
     if (!s || !s->policy.ready || !a || !w || first < 0 || size_t(first) >= s->policy.by_id.size())
         return -1;
-    auto x = s->policy.by_id[first];
-    if (x.lo == x.hi)
+    if (!s->positive(first))
         return -1;
     return s->draw(S85_D, first, a, w);
 }
@@ -534,8 +680,7 @@ int s85_query(s85_sampler *s, s85_mode mode, const int32_t *a, double *prob, dou
     for (int t = 0; t < s->n; ++t) {
         if (a[t] < 0 || size_t(a[t]) >= s->policy.by_id.size())
             return -1;
-        auto x = s->policy.by_id[a[t]];
-        empty = empty || x.lo == x.hi;
+        empty = empty || !s->positive(a[t]);
     }
     if (empty) {
         *prob = 0;
@@ -543,7 +688,7 @@ int s85_query(s85_sampler *s, s85_mode mode, const int32_t *a, double *prob, dou
         return 0;
     }
     if (s->table)
-        *prob = s->table->query(s->policy, a, mode == S85_D, w);
+        s->table_query(a, mode == S85_D, w, prob);
     else
         s->fisher(mode, -1, nullptr, w, a, prob);
     return 0;

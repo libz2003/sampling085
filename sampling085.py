@@ -13,6 +13,8 @@ for name, args, result in (
     ("create", [_E, ct.c_uint64], _H), ("destroy", [_H], None),
     ("prepare", [_H, _P, _E], _E), ("draw", [_H, _E, _I, _W], _E),
     ("step", [_H, _P, _E, _E, _I, _W], _E),
+    ("prepare_ranked", [_H, _P, _E, _I], _E),
+    ("step_ranked", [_H, _P, _E, _I, _E, _I, _W], _E),
     ("draw_given_first", [_H, ct.c_int32, _I, _W], _E),
     ("query", [_H, _E, _I, _W, _W], _E), ("bound", [_E, _E], ct.c_double),
 ):
@@ -68,18 +70,45 @@ class Sampler:
     def bound(self, mode="C"):
         return _lib.s85_bound(self.n, _mode(mode))
 
-    def prepare(self, p):
-        """Reuse this object across states. A writable contiguous float32 buffer is zero-copy."""
+    def _order_buffer(self, order, size):
+        try:
+            try:
+                v = memoryview(order)
+            except TypeError:
+                v = memoryview(array("i", map(operator.index, order)))
+            if v.ndim != 1 or len(v) != size:
+                raise ValueError("order must contain one ID per action")
+            if v.format != "i" or v.itemsize != 4 or not v.c_contiguous or v.readonly:
+                v = memoryview(array("i", map(operator.index, v.tolist())))
+            return (ct.c_int32 * size).from_buffer(v)
+        except (ValueError, TypeError, OverflowError) as exc:
+            _lib.s85_prepare(self._handle, None, 0)
+            raise ValueError("order must be a permutation of the action IDs") from exc
+
+    def prepare(self, p, *, order=None):
+        """Prepare masses. Optional order lists all action IDs from highest f to lowest."""
         buf = _buffer(p)
-        if _lib.s85_prepare(self._handle, buf, len(buf)):
-            raise ValueError("empty, invalid or zero-total policy, or closed sampler")
+        if order is None:
+            rc = _lib.s85_prepare(self._handle, buf, len(buf))
+        else:
+            ids = self._order_buffer(order, len(buf))
+            rc = _lib.s85_prepare_ranked(self._handle, buf, len(buf), ids)
+        if rc:
+            raise ValueError("invalid policy, action permutation, or closed sampler")
         return self
 
-    def step(self, p, mode="C"):
-        """Prepare a new float32 policy and return a weighted draw in one native call."""
+    def step(self, p, mode="C", *, order=None):
+        """Prepare and draw. Supply order to use a known target ranking for C or D."""
         buf = _buffer(p)
-        if _lib.s85_step(self._handle, buf, len(buf), _mode(mode), self._actions, self._weights):
-            raise ValueError("invalid policy or closed sampler")
+        mode_id = _mode(mode)
+        if order is None:
+            rc = _lib.s85_step(self._handle, buf, len(buf), mode_id, self._actions, self._weights)
+        else:
+            ids = self._order_buffer(order, len(buf))
+            rc = _lib.s85_step_ranked(self._handle, buf, len(buf), ids, mode_id,
+                                      self._actions, self._weights)
+        if rc:
+            raise ValueError("invalid policy, action permutation, or closed sampler")
         return tuple(self._actions), tuple(self._weights)
 
     def draw(self, mode="C"):

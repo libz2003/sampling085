@@ -118,3 +118,7 @@ To reproduce the committed measurements, export `VECLIB_MAXIMUM_THREADS=1`, `OPE
 ## Verification
 
 `make certify` verifies all seven parameter tables with integer and rational arithmetic. `make test` checks the compiled C and D tuple probabilities and every conditional slot weight against independent rational enumeration of every tuple on a three-action policy at each n=2..8. It also checks the D first marginal, the conditional generator given an external first action, unbiased label masses, general budgets, ties, zero masses, float32 subnormal tails and sampler reuse. The ranked tests additionally enumerate tuples for scrambled value order, exercise equal probabilities with distinct values, and check tiny interior actions and representable posteriors for joint probabilities below the double range.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).

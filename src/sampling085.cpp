@@ -162,6 +162,15 @@ template <class T> static Span span(const std::vector<T> &edges, const T &left, 
     return {lo, hi, magnitude(edges[lo + 1] - left) / width,
             magnitude(right - edges[hi]) / magnitude(edges[hi + 1] - edges[hi])};
 }
+static Span action_span(const Policy &policy, const RankLattice *exact,
+                        const std::vector<double> &edges, size_t grid, int label) {
+    if (exact) {
+        const int k = exact->rank_by_id[label];
+        return span(exact->grids[grid], exact->ends[k], exact->ends[k + 1]);
+    }
+    const auto x = policy.by_id[label];
+    return span(edges, x.lo, x.hi);
+}
 struct Band {
     int lo, end;
     double portion;
@@ -382,6 +391,94 @@ struct Table {
         }
         return parts.back();
     }
+    // Joint mass for a fixed first label (at tail rank first) and a consecutive
+    // range of second labels. Use the range itself, so tiny off-diagonal masses
+    // survive even when the diagonal probability rounds to the whole row.
+    double pair_range(const Policy &p, const RankLattice *exact, int first, int lo, int hi,
+                      bool anchored) const {
+        if (lo == hi)
+            return 0;
+        double q = 0, first_mass = 0;
+        for (size_t b = 0; b < parts.size(); ++b) {
+            const auto &c = parts[b];
+            Span s[2];
+            if (exact) {
+                const auto &e = exact->ends;
+                s[0] = span(exact->grids[b], e[first], e[first + 1]);
+                s[1] = span(exact->grids[b], e[lo], e[hi]);
+            } else {
+                const auto cut = [&](int k) { return k ? p.ends[k - 1] : 0.0; };
+                s[0] = span(c.edges, cut(first), cut(first + 1));
+                s[1] = span(c.edges, cut(lo), cut(hi));
+            }
+            c.pair_query(s, anchored, q, &first_mass);
+        }
+        return q;
+    }
+    // For each latent row the original slots are independent. A new label at
+    // slot t can come from itself, or from any earlier label followed by a
+    // uniform replacement. Sum these paths and their weights given the output.
+    bool distinct_query(const Policy &p, const RankLattice *exact, const int32_t *a,
+                        bool anchored, double *w, double *prob) const {
+        const int n = parts[0].n, support = int(p.sorted.size());
+        std::fill_n(w, n, 0.0);
+        double q = 0;
+        int scale = 0;
+        for (size_t b = 0; b < parts.size(); ++b) {
+            const auto &c = parts[b];
+            Span spans[NMAX];
+            for (int t = 0; t < n; ++t)
+                spans[t] = action_span(p, exact, c.edges, b, a[t]);
+            for (int start = 0; start < (anchored ? n : 1); ++start) {
+                const auto &list = c.lists[start]; // the first label is always retained
+                for (int r = list.offsets[spans[0].lo]; r < list.offsets[spans[0].hi + 1]; ++r) {
+                    const auto &row = c.rows[list.ids[r]];
+                    double mass = row.prob * (double(c.mix) / MIX);
+                    if (anchored)
+                        mass *= row.weight[start];
+                    int exponent = 0;
+                    double posterior[NMAX]{};
+                    for (int t = 0; t < n; ++t) {
+                        const int slot = (start + t) % n, cell = row.cell[slot];
+                        double path[NMAX];
+                        path[t] = spans[t].at(cell);
+                        double factor = path[t];
+                        for (int k = 0; k < t; ++k) {
+                            path[k] = spans[k].at(cell) / (support - t);
+                            factor += path[k];
+                        }
+                        if (factor == 0) {
+                            mass = 0;
+                            break;
+                        }
+                        int shift;
+                        mass *= std::frexp(factor, &shift);
+                        exponent += shift;
+                        for (int k = 0; k <= t; ++k)
+                            posterior[k] += row.weight[slot] * (path[k] / factor);
+                    }
+                    if (!mass)
+                        continue;
+                    if (q == 0 || exponent > scale) {
+                        q = std::ldexp(q, scale - exponent);
+                        for (int k = 0; k < n; ++k)
+                            w[k] = std::ldexp(w[k], scale - exponent);
+                        scale = exponent;
+                    }
+                    mass = std::ldexp(mass, exponent - scale);
+                    q += mass;
+                    for (int k = 0; k < n; ++k)
+                        w[k] += mass * posterior[k];
+                }
+            }
+        }
+        if (prob)
+            *prob = std::ldexp(q, scale);
+        if (q)
+            for (int k = 0; k < n; ++k)
+                w[k] /= q;
+        return q > 0;
+    }
     template <bool Exact>
     bool query(const Policy &p, const RankLattice *exact, const int32_t *actions, bool anchored,
                double *weights, double *prob = nullptr) const {
@@ -392,15 +489,8 @@ struct Table {
         for (size_t b = 0; b < parts.size(); ++b) {
             const auto &c = parts[b];
             Span s[NMAX];
-            for (int t = 0; t < n; ++t) {
-                if constexpr (Exact) {
-                    const int k = exact->rank_by_id[actions[t]];
-                    s[t] = span(exact->grids[b], exact->ends[k], exact->ends[k + 1]);
-                } else {
-                    const auto x = p.by_id[actions[t]];
-                    s[t] = span(c.edges, x.lo, x.hi);
-                }
-            }
+            for (int t = 0; t < n; ++t)
+                s[t] = action_span(p, Exact ? exact : nullptr, c.edges, b, actions[t]);
             if (n == 2)
                 c.pair_query(s, anchored, q, weights);
             else
@@ -460,7 +550,13 @@ static std::vector<double> fisher_edges(int n) {
     return e;
 }
 static bool valid_mode(s85_mode m) {
-    return m == S85_C || m == S85_D;
+    return m == S85_C || m == S85_D || m == S85_C_DISTINCT || m == S85_D_DISTINCT;
+}
+static bool distinct_mode(s85_mode m) {
+    return m == S85_C_DISTINCT || m == S85_D_DISTINCT;
+}
+static s85_mode base_mode(s85_mode m) {
+    return m == S85_D || m == S85_D_DISTINCT ? S85_D : S85_C;
 }
 } // namespace
 
@@ -471,6 +567,9 @@ struct s85_sampler {
     std::unique_ptr<RankLattice> lattice;
     const Table *table;
     std::vector<double> edges_c, edges_d;
+    std::vector<uint8_t> chosen;
+    std::vector<Span> distinct_spans;
+    std::vector<double> distinct_factors;
     explicit s85_sampler(int count, uint64_t seed) : n(count), rng{seed}, table(fixed_table(n)) {
         if (!table) {
             edges_c = fisher_edges(n);
@@ -528,6 +627,63 @@ struct s85_sampler {
         return lattice ? table->query<true>(policy, lattice.get(), a, anchored, w, q)
                        : table->query<false>(policy, nullptr, a, anchored, w, q);
     }
+    bool choose_left(double left, double right) {
+        if (left == 0 || right == 0)
+            return left > 0;
+        // Test the smaller tail directly, including probabilities far below 1 ulp of one.
+        return left <= right ? rng.unit() < left / (left + right)
+                             : rng.unit() >= right / (left + right);
+    }
+    bool distinct_pair(int32_t first, int32_t second, bool anchored, int32_t *drawn_second,
+                       double *w, double *prob) {
+        const int support = int(policy.sorted.size());
+        const int rank = lattice ? lattice->rank_by_id[first]
+                                 : int(std::lower_bound(policy.ends.begin(), policy.ends.end(),
+                                                        policy.by_id[first].hi) - policy.ends.begin());
+        const auto range = [&](int lo, int hi) {
+            return table->pair_range(policy, lattice.get(), rank, lo, hi, anchored);
+        };
+        const double diagonal = range(rank, rank + 1);
+        double keep = 1;
+        if (diagonal > 0) {
+            const double before = range(0, rank), after = range(rank + 1, support);
+            const double off = before + after;
+            if (off == 0) {
+                if (drawn_second) {
+                    int k = int(rng.below(support - 1));
+                    *drawn_second = Policy::id(policy.sorted[k + (k >= rank)]);
+                }
+                w[0] = 1;
+                w[1] = 0;
+                if (prob)
+                    *prob = diagonal / (support - 1);
+                return true;
+            }
+            keep = off / (off + diagonal);
+            if (drawn_second && second == first) {
+                const bool before_first = choose_left(before, after);
+                int lo = before_first ? 0 : rank + 1, hi = before_first ? rank : support;
+                while (hi - lo > 1) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if (choose_left(range(lo, mid), range(mid, hi)))
+                        hi = mid;
+                    else
+                        lo = mid;
+                }
+                *drawn_second = second = Policy::id(policy.sorted[lo]);
+            }
+        }
+        const int32_t pair[] = {first, second};
+        if (!table_query(pair, anchored, w, prob))
+            return false;
+        if (diagonal > 0) {
+            w[1] *= keep;
+            w[0] = 1 - w[1];
+            if (prob)
+                *prob /= keep;
+        }
+        return true;
+    }
     void fisher(s85_mode mode, int32_t forced, int32_t *a, double *w, const int32_t *query,
                 double *prob) {
         const bool anchored = mode == S85_D && n > 1;
@@ -570,10 +726,72 @@ struct s85_sampler {
         if (prob)
             *prob = q;
     }
-    int draw(s85_mode mode, int32_t forced, int32_t *a, double *w) {
+    bool distinct_fisher_query(s85_mode mode, const int32_t *a, double *w, double *prob) {
+        const bool anchored = mode == S85_D;
+        const auto &edges = anchored ? edges_d : edges_c;
+        const double alpha = anchored ? s85_bound(n, S85_D) : 0;
+        const int support = int(policy.sorted.size());
+        distinct_spans.resize(n);
+        distinct_factors.assign(n, 0.0);
+        std::fill_n(w, n, 0.0);
+        if (anchored) {
+            w[0] = alpha;
+            auto x = policy.by_id[a[0]];
+            distinct_factors[0] = lattice ? lattice->probability(a[0]) : x.hi - x.lo;
+        }
+        for (int k = 0; k < n; ++k)
+            distinct_spans[k] = action_span(policy, lattice.get(), edges, anchored ? 1 : 0, a[k]);
+        // Each output interval intersects consecutive strata. Across all distinct
+        // labels there are at most 2n nonempty intersections.
+        const auto each_path = [&](auto visit) {
+            for (int k = 0; k < n; ++k) {
+                const Span &s = distinct_spans[k];
+                for (int j = s.lo; j <= std::min(s.hi, n - 1 - k); ++j) {
+                    const int t = n - 1 - j;
+                    const double path = k == t ? s.at(j) : s.at(j) / (support - t);
+                    visit(k, t, j, path);
+                }
+            }
+        };
+        each_path([&](int, int t, int, double path) { distinct_factors[t] += path; });
+        const auto end = distinct_factors.end();
+        if (std::find(distinct_factors.begin(), end, 0.0) != end) {
+            if (prob)
+                *prob = 0;
+            std::fill_n(w, n, 0.0);
+            return false;
+        }
+        each_path([&](int k, int t, int j, double path) {
+            w[k] += (1 - alpha) * (edges[j + 1] - edges[j]) * (path / distinct_factors[t]);
+        });
+        if (prob)
+            *prob = std::accumulate(distinct_factors.begin(), distinct_factors.end(),
+                                    1.0, std::multiplies<double>());
+        return true;
+    }
+    bool distinct_query(s85_mode mode, const int32_t *a, double *w, double *prob) {
+        if (n == 2)
+            return distinct_pair(a[0], a[1], mode == S85_D, nullptr, w, prob);
+        return table ? table->distinct_query(policy, lattice.get(), a, mode == S85_D, w, prob)
+                     : distinct_fisher_query(mode, a, w, prob);
+    }
+    bool has_repeat(const int32_t *a) {
+        if (n == 2)
+            return a[0] == a[1];
+        chosen.resize(policy.by_id.size());
+        bool repeat = false;
+        for (int t = 0; t < n; ++t) {
+            repeat |= chosen[a[t]] != 0;
+            chosen[a[t]] = 1;
+        }
+        for (int t = 0; t < n; ++t)
+            chosen[a[t]] = 0;
+        return repeat;
+    }
+    void draw_original(s85_mode mode, int32_t forced, int32_t *a, double *w) {
         if (!table) {
             fisher(mode, forced, a, w, nullptr, nullptr);
-            return 0;
+            return;
         }
         const bool anchored = mode == S85_D;
         const auto &c = table->choose(rng);
@@ -607,7 +825,30 @@ struct s85_sampler {
             const int j = c.rows[row].cell[slot];
             a[t] = sample_cell(c.edges, grid, j);
         }
-        return table_query(a, anchored, w) ? 0 : -1;
+    }
+    int draw(s85_mode mode, int32_t forced, int32_t *a, double *w) {
+        const auto base = base_mode(mode);
+        const auto support = policy.sorted.size();
+        if (distinct_mode(mode) && size_t(n) > support)
+            return S85_INSUFFICIENT_SUPPORT;
+        draw_original(base, forced, a, w);
+        if (!distinct_mode(mode) || n == 1)
+            return !table || table_query(a, base == S85_D, w) ? 0 : -1;
+        try {
+            if (n == 2)
+                return distinct_pair(a[0], a[1], base == S85_D, a + 1, w, nullptr) ? 0 : -1;
+            chosen.resize(policy.by_id.size());
+            for (int t = 0; t < n; ++t) {
+                while (chosen[a[t]])
+                    a[t] = Policy::id(policy.sorted[rng.below(support)]);
+                chosen[a[t]] = 1;
+            }
+            for (int t = 0; t < n; ++t)
+                chosen[a[t]] = 0;
+            return distinct_query(base, a, w, nullptr) ? 0 : -1;
+        } catch (...) {
+            return -1;
+        }
     }
 };
 extern "C" {
@@ -666,12 +907,18 @@ int s85_step_ranked(s85_sampler *s, const float *p, int m, const int32_t *order,
         return -1;
     return s85_draw(s, mode, a, w);
 }
-int s85_draw_given_first(s85_sampler *s, int32_t first, int32_t *a, double *w) {
+static int given_first(s85_sampler *s, s85_mode mode, int32_t first, int32_t *a, double *w) {
     if (!s || !s->policy.ready || !a || !w || first < 0 || size_t(first) >= s->policy.by_id.size())
         return -1;
     if (!s->positive(first))
         return -1;
-    return s->draw(S85_D, first, a, w);
+    return s->draw(mode, first, a, w);
+}
+int s85_draw_given_first(s85_sampler *s, int32_t first, int32_t *a, double *w) {
+    return given_first(s, S85_D, first, a, w);
+}
+int s85_draw_given_first_distinct(s85_sampler *s, int32_t first, int32_t *a, double *w) {
+    return given_first(s, S85_D_DISTINCT, first, a, w);
 }
 int s85_query(s85_sampler *s, s85_mode mode, const int32_t *a, double *prob, double *w) {
     if (!s || !s->policy.ready || !valid_mode(mode) || !a || !prob || !w)
@@ -682,15 +929,29 @@ int s85_query(s85_sampler *s, s85_mode mode, const int32_t *a, double *prob, dou
             return -1;
         empty = empty || !s->positive(a[t]);
     }
+    const auto base = base_mode(mode);
+    if (distinct_mode(mode) && s->n > 1) {
+        if (size_t(s->n) > s->policy.sorted.size())
+            return S85_INSUFFICIENT_SUPPORT;
+        try {
+            if (!empty && !s->has_repeat(a)) {
+                s->distinct_query(base, a, w, prob);
+                return 0;
+            }
+            empty = true;
+        } catch (...) {
+            return -1;
+        }
+    }
     if (empty) {
         *prob = 0;
         std::fill_n(w, s->n, 0.0);
         return 0;
     }
     if (s->table)
-        s->table_query(a, mode == S85_D, w, prob);
+        s->table_query(a, base == S85_D, w, prob);
     else
-        s->fisher(mode, -1, nullptr, w, a, prob);
+        s->fisher(base, -1, nullptr, w, a, prob);
     return 0;
 }
 double s85_bound(int n, s85_mode mode) {
@@ -698,7 +959,7 @@ double s85_bound(int n, s85_mode mode) {
         return std::numeric_limits<double>::quiet_NaN();
     if (n <= NMAX)
         return bounds[n];
-    if (mode == S85_C)
+    if (base_mode(mode) == S85_C)
         return fisher_bound(n);
     const double cap = fisher_bound(n - 1);
     return cap / (1 + cap);

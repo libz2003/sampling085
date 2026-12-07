@@ -4,7 +4,7 @@ Obtain a weighted group of actions from one discrete policy evaluation. The nati
 
 - **C** uses the fixed-budget strategy for the requested number of slots.
 - **D** draws the first action from the policy `p`. The first action can also be supplied by an environment or a policy runner.
-- A fresh `p` and an optional value ranking are allowed at each state. Actions can repeat. IDs are zero-based indices into the original probability vector. By default, the sampler ranks by descending mass and breaks ties by input order.
+- A fresh `p` and an optional value ranking are allowed at each state. Actions can repeat by default. Set `allow_repeats=False` to request distinct positive-mass actions. IDs are zero-based indices into the original probability vector. By default, the sampler ranks by descending mass and breaks ties by input order.
 
 ## Build and run
 
@@ -33,6 +33,27 @@ with Sampler(n=4, seed=57) as s:
 With PyTorch, pass `p.detach().contiguous().numpy()` for a one-dimensional float32 CPU tensor. The wrapper borrows the buffer during the call. The handle retains the prepared sorted action intervals and owns its RNG. Use one handle per worker thread. The small-n strategy index is initialized once per process and budget and can be shared. The public C interface is in [include/sampling085.h](include/sampling085.h). `s85_step` combines preparation, sampling and conditional weighting in one call.
 
 If the caller fixes the first action, `draw_given_first` samples the remaining slots conditionally and returns the ordinary D weights. Averaging these draws over a first action with law `p` recovers the unconditional D estimator. A single prescribed first action generally has a different conditional mean. A group's D joint probability can be queried with `query`. Divide by the normalized mass of its first action to obtain the conditional probability given that action.
+
+## Sampling distinct actions
+
+```python
+from sampling085 import Sampler
+
+with Sampler(2, seed=57, allow_repeats=False) as s:
+    s.prepare([0.6, 0.3, 0.1])
+    actions, weights = s.draw("C")
+    actions, weights = s.draw_given_first(0)  # D with an external first action
+    probability, weights = s.query(actions, "D")
+    actions, weights = s.step([0.6, 0.3, 0.1], "D", allow_repeats=True)
+```
+
+The sampler setting applies to every budget. A keyword on `step`, `draw`, `draw_given_first`, or `query` overrides it for that call. Use the same setting when querying a draw. Both C and D return exactly `n` distinct IDs in this mode. D retains the first action and its policy marginal. With fewer than `n` positive-mass actions, drawing or querying the distinct law raises `ValueError`. On a feasible policy, a tuple containing a repeated ID has zero probability and zero query weights.
+
+For two slots, let `r` be the original conditional repeat probability given the first action. The new second action follows the original conditional law restricted to a different action. Its original weight is multiplied by `1-r`, and the first action gets the remaining weight. If the original row always repeats, choose uniformly among the other positive-mass actions and give the second slot weight zero.
+
+For three or more slots, scan an original draw in order. Each time an action has already appeared in the output, replace it uniformly from the remaining positive-mass IDs. Every original action is present in the final tuple. The returned weight for each ID is its expected total original weight conditional on that final ordered tuple. A replacement can receive zero weight. For a deterministic function, the resulting estimate is the conditional expectation of the original estimate given the output. This preserves unbiasedness and can only decrease variance for each function, so the existing bounds also apply.
+
+Native callers use `S85_C_DISTINCT` or `S85_D_DISTINCT` in the draw, step and query APIs, and `s85_draw_given_first_distinct` for an external first action. An infeasible budget returns `S85_INSUFFICIENT_SUPPORT`.
 
 ## When the ranking of f is known
 

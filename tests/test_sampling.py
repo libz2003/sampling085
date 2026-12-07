@@ -2,8 +2,8 @@
 from array import array
 from collections import Counter, defaultdict
 from fractions import Fraction as F
-from itertools import product
-from math import isclose, isfinite
+from itertools import permutations, product
+from math import isclose, isfinite, pi, prod, sin
 from pathlib import Path
 import random
 import sys
@@ -357,3 +357,172 @@ class KnownOrderTest(unittest.TestCase):
                 if mode=="C":
                     for u,v in zip(w,w_ref):
                         self.assertAlmostEqual(u,float(v),places=12)
+
+
+class DistinctTest(unittest.TestCase):
+    def test_pair_law_and_forced_generator(self):
+        p = [6, 3, 1, 0]
+        for order in (None, [2, 0, 3, 1]):
+            with Sampler(2, 57, allow_repeats=False) as s:
+                s.prepare(p, order=order)
+                for mode, law in zip(("C", "D"), enumerate_law(2, p, order)):
+                    for i in range(3):
+                        marginal = sum(v[0] for a, v in law.items() if a[0] == i)
+                        off = sum(v[0] for a, v in law.items() if a[0] == i and a[1] != i)
+                        keep = off / marginal
+                        for j in range(len(p)):
+                            pair = (i, j)
+                            q, w = s.query(pair, mode)
+                            if i == j or pair not in law:
+                                self.assertEqual((q, w), (0., (0., 0.)))
+                                continue
+                            mass, _, second = law[pair]
+                            self.assertAlmostEqual(q, float(mass / keep), places=12)
+                            self.assertAlmostEqual(w[1], float(keep * second / mass), places=12)
+                            self.assertEqual(sum(w), 1.)
+                        if mode == "D":
+                            counts = Counter()
+                            for _ in range(600):
+                                a, w = s.draw_given_first(i)
+                                self.assertEqual(a[0], i)
+                                self.assertNotEqual(*a)
+                                self.assertEqual(w, s.query(a, mode)[1])
+                                counts[a[1]] += 1
+                            for j in range(3):
+                                mu = 600 * s.query((i, j), mode)[0] / float(marginal)
+                                self.assertLessEqual(abs(counts[j]-mu), 6*(mu+1)**.5)
+
+    def test_repaired_table_against_all_original_paths(self):
+        p, labels, order = [10, 3, 1, 2, 0], range(4), [2, 0, 4, 3, 1]
+        n = 3
+        with Sampler(n, 132, allow_repeats=False) as s:
+            s.prepare(p, order=order)
+            for mode, law in zip(("C", "D"), enumerate_law(n, p, order)):
+                expected = defaultdict(lambda: [F(0)]*(n+1))
+                for raw, moments in law.items():
+                    paths = [((), F(1))]
+                    for label in raw:
+                        following = []
+                        for prefix, mass in paths:
+                            options = [label] if label not in prefix else [i for i in labels if i not in prefix]
+                            following.extend((prefix+(i,), mass/len(options)) for i in options)
+                        paths = following
+                    for a, mass in paths:
+                        entry = expected[a]
+                        entry[0] += mass * moments[0]
+                        for t, label in enumerate(raw):
+                            entry[1+a.index(label)] += mass * moments[t+1]
+                weighted, first = [0.]*4, [0.]*4
+                for a in product(range(5), repeat=n):
+                    q, w = s.query(a, mode)
+                    if a not in expected:
+                        self.assertEqual((q, w), (0., (0.,)*n))
+                        continue
+                    mass, *values = expected[a]
+                    self.assertAlmostEqual(q, float(mass), places=12)
+                    for label, actual, value in zip(a, w, values):
+                        self.assertAlmostEqual(actual, float(value/mass), places=12)
+                        weighted[label] += q * actual
+                    first[a[0]] += q
+                for i in labels:
+                    self.assertAlmostEqual(weighted[i], p[i]/sum(p))
+                    if mode == "D":
+                        self.assertAlmostEqual(first[i], p[i]/sum(p))
+                counts = Counter()
+                for _ in range(1200):
+                    a, w = s.draw(mode)
+                    self.assertIn(a, expected)
+                    self.assertEqual(w, s.query(a, mode)[1])
+                    counts[a] += 1
+                for a, values in expected.items():
+                    mu = 1200 * float(values[0])
+                    self.assertLessEqual(abs(counts[a]-mu), 6*(mu+1)**.5)
+
+    def test_distinct_fisher_posterior(self):
+        p = [19, 5, 4, 3, 1, 4, 3, 2, 7, 0, 8]
+        order = [2, 1, 0, 5, 4, 3, 7, 6, 8, 9, 10]
+        support = sum(x > 0 for x in p)
+        intervals, end = {}, 0
+        for i in order:
+            intervals[i] = (end / sum(p), (end+p[i]) / sum(p))
+            end += p[i]
+        n = 9
+        with Sampler(n, 371, allow_repeats=False) as s:
+            s.prepare(p, order=order)
+            for mode in ("C", "D"):
+                slots = n - (mode == "D")
+                edges = [sin(pi*j/(2*slots))**2 for j in range(slots+1)]
+                alpha = s.bound(mode) if mode == "D" else 0.
+                for _ in range(6):
+                    a, w = s.draw(mode)
+                    factors, weights = [], []
+                    for t in range(n):
+                        if mode == "D" and t == 0:
+                            factors.append([(0, p[a[0]]/sum(p))])
+                            weights.append(alpha)
+                            continue
+                        j = t - (mode == "D")
+                        lo, hi = edges[j:j+2]
+                        weights.append((1-alpha)*(hi-lo))
+                        options = []
+                        for k in range(t+1):
+                            left, right = intervals[a[k]]
+                            overlap = min(hi, right) - max(lo, left)
+                            if overlap > 0:
+                                chance = overlap/(hi-lo) / (1 if k == t else support-t)
+                                options.append((k, chance))
+                        factors.append(options)
+                    joint, weighted = 0., [0.]*n
+                    for path in product(*factors):
+                        mass = prod(chance for _, chance in path)
+                        joint += mass
+                        for (k, _), weight in zip(path, weights):
+                            weighted[k] += mass*weight
+                    q, posterior = s.query(a, mode)
+                    self.assertTrue(isclose(q, joint, rel_tol=4e-12))
+                    self.assertEqual(w, posterior)
+                    for actual, value in zip(w, weighted):
+                        self.assertAlmostEqual(actual, value/joint, places=12)
+
+    def test_support_switching_all_budgets_and_precision(self):
+        with Sampler(3, 8, allow_repeats=False) as s:
+            s.prepare([0, 2, 1])
+            for call in (lambda: s.draw(), lambda: s.query([1, 1, 2], "D"),
+                         lambda: s.draw_given_first(2), lambda: s.step([0, 2, 1], "D")):
+                with self.assertRaisesRegex(ValueError, "positive-mass"):
+                    call()
+            a, w = s.draw("D", allow_repeats=True)
+            self.assertEqual(w, s.query(a, "D", allow_repeats=True)[1])
+            self.assertEqual(len(set(s.step([2, 1, 3])[0])), 3)
+        for n in (*range(1, 11), 32, 512):
+            p = [4.] + [0.03]*n + [0.]
+            with self.subTest(n=n), Sampler(n, 12) as s, Sampler(n, 12) as original:
+                s.prepare(p)
+                original.prepare(p)
+                for mode in ("C", "D"):
+                    self.assertEqual(s.draw(mode, allow_repeats=True), original.draw(mode))
+                for mode in ("C", "D"):
+                    a, w = s.step(p, mode, allow_repeats=False)
+                    self.assertEqual(len(set(a)), n)
+                    self.assertNotIn(len(p)-1, a)
+                    self.assertEqual(s.query(a, mode, allow_repeats=False)[1], w)
+                    self.assertTrue(all(isfinite(x) and x >= 0 for x in w))
+                    self.assertAlmostEqual(sum(w), 1.)
+                a, w = s.draw_given_first(n, allow_repeats=False)
+                self.assertEqual(a[0], n)
+                self.assertEqual(len(set(a)), n)
+                self.assertEqual(s.query(a, "D", allow_repeats=False)[1], w)
+        tiny = 2.**-149
+        with Sampler(2, 23, allow_repeats=False) as s:
+            p = [1., tiny, 2.**-100]
+            s.prepare(p, order=[2, 1, 0])
+            for mode in ("C", "D"):
+                mass = [0.]*3
+                for a in permutations(range(3), 2):
+                    q, w = s.query(a, mode)
+                    for label, weight in zip(a, w):
+                        mass[label] += q*weight
+                for actual, value in zip(mass, p):
+                    self.assertTrue(isclose(actual, value/sum(p), rel_tol=1e-12))
+            for _ in range(10):
+                self.assertNotEqual(*s.draw_given_first(0)[0])

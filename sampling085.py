@@ -16,16 +16,18 @@ for name, args, result in (
     ("prepare_ranked", [_H, _P, _E, _I], _E),
     ("step_ranked", [_H, _P, _E, _I, _E, _I, _W], _E),
     ("draw_given_first", [_H, ct.c_int32, _I, _W], _E),
+    ("draw_given_first_distinct", [_H, ct.c_int32, _I, _W], _E),
     ("query", [_H, _E, _I, _W, _W], _E), ("bound", [_E, _E], ct.c_double),
 ):
     fn = getattr(_lib, "s85_" + name)
     fn.argtypes, fn.restype = args, result
 
 
-def _mode(mode):
-    if mode not in ("C", "D"):
-        raise ValueError("mode must be 'C' or 'D'")
-    return int(mode == "D")
+def _check_result(rc, message):
+    if rc == -2:
+        raise ValueError("distinct sampling requires at least n positive-mass actions")
+    if rc:
+        raise ValueError(message)
 
 
 def _buffer(p):
@@ -43,7 +45,10 @@ def _buffer(p):
 
 
 class Sampler:
-    def __init__(self, n, seed=0):
+    def __init__(self, n, seed=0, *, allow_repeats=True):
+        if allow_repeats not in (False, True):
+            raise ValueError("allow_repeats must be a boolean")
+        self.allow_repeats = bool(allow_repeats)
         self.n = operator.index(n)
         if not 1 <= self.n < 2**31 - 1:
             raise ValueError("n is outside the native integer range")
@@ -67,8 +72,16 @@ class Sampler:
     def __exit__(self, *unused):
         self.close()
 
-    def bound(self, mode="C"):
-        return _lib.s85_bound(self.n, _mode(mode))
+    def _mode(self, mode, allow_repeats):
+        if mode not in ("C", "D"):
+            raise ValueError("mode must be 'C' or 'D'")
+        repeats = self.allow_repeats if allow_repeats is None else allow_repeats
+        if repeats not in (False, True):
+            raise ValueError("allow_repeats must be a boolean")
+        return int(mode == "D") + (0 if repeats else 2)
+
+    def bound(self, mode="C", *, allow_repeats=None):
+        return _lib.s85_bound(self.n, self._mode(mode, allow_repeats))
 
     def _order_buffer(self, order, size):
         try:
@@ -97,38 +110,42 @@ class Sampler:
             raise ValueError("invalid policy, action permutation, or closed sampler")
         return self
 
-    def step(self, p, mode="C", *, order=None):
+    def step(self, p, mode="C", *, order=None, allow_repeats=None):
         """Prepare and draw. Supply order to use a known target ranking for C or D."""
         buf = _buffer(p)
-        mode_id = _mode(mode)
+        mode_id = self._mode(mode, allow_repeats)
         if order is None:
             rc = _lib.s85_step(self._handle, buf, len(buf), mode_id, self._actions, self._weights)
         else:
             ids = self._order_buffer(order, len(buf))
             rc = _lib.s85_step_ranked(self._handle, buf, len(buf), ids, mode_id,
                                       self._actions, self._weights)
-        if rc:
-            raise ValueError("invalid policy, action permutation, or closed sampler")
+        _check_result(rc, "invalid policy, action permutation, or closed sampler")
         return tuple(self._actions), tuple(self._weights)
 
-    def draw(self, mode="C"):
-        if _lib.s85_draw(self._handle, _mode(mode), self._actions, self._weights):
-            raise ValueError("cannot draw; prepare a valid policy first")
+    def draw(self, mode="C", *, allow_repeats=None):
+        mode_id = self._mode(mode, allow_repeats)
+        _check_result(_lib.s85_draw(self._handle, mode_id, self._actions, self._weights),
+                      "cannot draw; prepare a valid policy first")
         return tuple(self._actions), tuple(self._weights)
 
-    def draw_given_first(self, first):
+    def draw_given_first(self, first, *, allow_repeats=None):
         first = operator.index(first)
-        if not 0 <= first < 2**31 or _lib.s85_draw_given_first(
-                self._handle, first, self._actions, self._weights):
+        if not 0 <= first < 2**31:
             raise ValueError("first must be a valid positive-mass action")
+        mode = self._mode("D", allow_repeats)
+        draw = _lib.s85_draw_given_first_distinct if mode == 3 else _lib.s85_draw_given_first
+        _check_result(draw(self._handle, first, self._actions, self._weights),
+                      "first must be a valid positive-mass action")
         return tuple(self._actions), tuple(self._weights)
 
-    def query(self, actions, mode="C"):
+    def query(self, actions, mode="C", *, allow_repeats=None):
         a = tuple(map(operator.index, actions))
         if len(a) != self.n or any(not 0 <= i < 2**31 for i in a):
             raise ValueError("invalid action tuple")
         prob = ct.c_double()
-        if _lib.s85_query(self._handle, _mode(mode), (ct.c_int32*self.n)(*a),
-                          ct.byref(prob), self._weights):
-            raise ValueError("invalid action or unprepared policy")
+        mode_id = self._mode(mode, allow_repeats)
+        _check_result(_lib.s85_query(self._handle, mode_id, (ct.c_int32*self.n)(*a),
+                                     ct.byref(prob), self._weights),
+                      "invalid action or unprepared policy")
         return prob.value, tuple(self._weights)

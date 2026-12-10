@@ -1,6 +1,6 @@
 #include "sampling085.h"
 #include "random.hpp"
-#include "certified_worker.hpp"
+#include "certified_sampler.hpp"
 #include "rank_lattice.hpp"
 #include <algorithm>
 #include <array>
@@ -34,7 +34,7 @@ struct RawComponent {
     const RawRow *rows;
     size_t count;
 };
-#include "tables.inc"
+#include "small_tables.inc"
 static_assert(sizeof(bounds) / sizeof(*bounds) == NMAX + 1, "table budget mismatch");
 static_assert(NMAX < 32, "slot masks must fit in a uint32_t");
 
@@ -629,7 +629,7 @@ struct s85_sampler {
     Random rng;
     Policy policy;
     std::unique_ptr<RankLattice> table_lattice;
-    std::unique_ptr<sampling085::CertifiedWorker> worker;
+    std::unique_ptr<sampling085::CertifiedSampler> large;
     const Table *table;
     std::vector<uint8_t> chosen;
     struct SpanEntry {
@@ -643,17 +643,18 @@ struct s85_sampler {
     bool queried = false;
     explicit s85_sampler(int count, uint64_t seed) : n(count), rng{seed}, table(fixed_table(n)) {}
     bool prepare(const float *p, int m, const int32_t *order) {
-        if (n > NMAX) {
-            policy.ready = false;
-            if (!p || m <= 0)
-                return false;
-            if (!worker || !worker->connected())
-                worker = std::make_unique<sampling085::CertifiedWorker>(n, rng.state);
-            policy.ready = worker->prepare(p, m, order) == 0;
-            return policy.ready;
-        }
         if (!policy.prepare(p, m, order))
             return false;
+        if (n > NMAX) {
+            if (!large)
+                large = std::make_unique<sampling085::CertifiedSampler>(n, rng);
+            std::vector<int> ranked;
+            ranked.reserve(policy.sorted.size());
+            for (auto it = policy.sorted.rbegin(); it != policy.sorted.rend(); ++it)
+                ranked.push_back(Policy::id(*it));
+            large->prepare(p, m, std::move(ranked));
+            return true;
+        }
         if (++generation == 0)
             span_cache.reset();
         queried = false;
@@ -837,7 +838,7 @@ struct s85_sampler {
     }
     int draw(s85_mode mode, int32_t forced, int32_t *a, double *w) {
         if (n > NMAX)
-            return worker->draw(mode, forced, a, w);
+            return large->draw(mode, forced, a, w);
         if (n == 1) {
             a[0] = forced >= 0 ? forced : table_lattice
                 ? precise_label(*table_lattice, table_lattice->position(rng, -1)) : policy.label(rng.unit());
@@ -905,7 +906,11 @@ int s85_prepare_ranked(s85_sampler *s, const float *p, int m, const int32_t *ord
 int s85_draw(s85_sampler *s, s85_mode mode, int32_t *actions, double *weights) {
     if (!s || !s->policy.ready || !valid_mode(mode) || !actions || !weights)
         return -1;
-    return s->draw(mode, -1, actions, weights);
+    try {
+        return s->draw(mode, -1, actions, weights);
+    } catch (...) {
+        return -1;
+    }
 }
 int s85_step(s85_sampler *s, const float *p, int m, s85_mode mode, int32_t *a, double *w) {
     if (s85_prepare(s, p, m))
@@ -921,11 +926,13 @@ int s85_step_ranked(s85_sampler *s, const float *p, int m, const int32_t *order,
 static int given_first(s85_sampler *s, s85_mode mode, int32_t first, int32_t *a, double *w) {
     if (!s || !s->policy.ready || !a || !w || first < 0)
         return -1;
-    if (s->n > NMAX)
-        return s->worker->draw(mode, first, a, w);
-    if (size_t(first) >= s->policy.by_id.size() || !s->positive(first))
+    if (size_t(first) >= s->policy.by_id.size() || (s->n <= NMAX && !s->positive(first)))
         return -1;
-    return s->draw(mode, first, a, w);
+    try {
+        return s->draw(mode, first, a, w);
+    } catch (...) {
+        return -1;
+    }
 }
 int s85_draw_given_first(s85_sampler *s, int32_t first, int32_t *a, double *w) {
     return given_first(s, S85_D, first, a, w);
@@ -936,8 +943,13 @@ int s85_draw_given_first_distinct(s85_sampler *s, int32_t first, int32_t *a, dou
 int s85_query(s85_sampler *s, s85_mode mode, const int32_t *a, double *prob, double *w) {
     if (!s || !s->policy.ready || !valid_mode(mode) || !a || !prob || !w)
         return -1;
-    if (s->n > NMAX)
-        return s->worker->query(mode, a, prob, w);
+    if (s->n > NMAX) {
+        try {
+            return s->large->query(mode, a, prob, w);
+        } catch (...) {
+            return -1;
+        }
+    }
     bool empty = false;
     for (int t = 0; t < s->n; ++t) {
         if (a[t] < 0 || size_t(a[t]) >= s->policy.by_id.size())

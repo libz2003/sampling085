@@ -8,13 +8,36 @@ Obtain a weighted group of actions from one discrete policy evaluation. The nati
 
 ## Build and run
 
-Dependencies are a C++17 compiler with unsigned 128-bit integer support (Apple Clang, Clang or GCC), Make and Python 3.9+. Budgets through 20 run entirely in C++. Starting at 21, the Python API runs the standard-library certified engine in process. Standalone C clients on macOS and Linux use one local Python worker per large-budget handle. Keep the repository's `reference/` directory alongside `build/` when deploying the shared library. The worker uses `python3` on PATH, or the executable named in `SAMPLING085_PYTHON`. The native benchmark uses Apple Accelerate on macOS, OpenBLAS when available through pkg-config on Linux, and a portable matrix-vector loop otherwise.
+Build with Make and a C++17 compiler supporting unsigned 128-bit integers, such as Apple Clang, Clang or GCC. Every budget runs in C++, including preparation, sampling with a prescribed first action and tuple queries. All coefficients are embedded in the shared library (about 47 MiB on macOS arm64). A C or C++ application can deploy that library by itself. Python 3.9+ is optional for the Python interface, reference tests and certificate verification.
 
 ```sh
 make
-make test
-make certify
+make test-native                # standalone client with an empty executable search path
 ```
+
+The native build produces `build/libsampling085.dylib` on macOS or `build/libsampling085.so` on Linux. Link with `-Lbuild -lsampling085` and include the public header with `-Iinclude`. When shipping the library beside your executable, set its runtime search path to `@loader_path` on macOS or `$ORIGIN` on Linux. Each handle can be reused as the policy changes. For example, this C++ function draws 64 distinct actions and computes their conditional weights.
+
+```cpp
+#include "sampling085.h"
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+void sample_example() {
+    constexpr int n = 64;
+    std::vector<float> policy(128, 1.0f);
+    std::vector<int32_t> actions(n);
+    std::vector<double> weights(n);
+    std::unique_ptr<s85_sampler, decltype(&s85_destroy)> sampler(s85_create(n, 57), s85_destroy);
+    if (!sampler || s85_step(sampler.get(), policy.data(), int(policy.size()),
+                             S85_D_DISTINCT, actions.data(), weights.data()) != 0)
+        throw std::runtime_error("sampling failed");
+    // actions[0] has law p. Each weights[i] belongs to actions[i].
+}
+```
+
+The Python interface calls the same library.
 
 ```python
 from array import array
@@ -138,13 +161,41 @@ For an output tuple a, a row r and rotation k contribute probability proportiona
 
 When n ≥ 21 and the positive support fits in the budget, the sampler visits every positive action and gives it total weight p[a]. Every draw then returns the exact policy expectation for every deterministic function. D chooses its first action from p. Surplus slots are filled with repeated visits in repeats-allowed mode.
 
-When the support exceeds the budget, sampling uses the indicated certified law. For 21–82, a label likelihood is the product of its slot overlaps within a row, summed over rows. For 83–658, forward and backward messages condition the transition and end weights on the labels. For continuous phase blocks, the labels restrict a common uniform phase to an interval. Its midpoint gives the conditional mean of each affine slot weight. Positive float32 masses are read exactly, including subnormals in the interior of a caller-supplied order. The joint probability returned in double precision can underflow while the conditional weights remain informative.
+When the support exceeds the budget, sampling uses the indicated certified law. For 21–82, a label likelihood is the product of its slot overlaps within a row, summed over rows. For 83–658, forward and backward messages condition the transition and end weights on the labels. For continuous phase blocks, the labels restrict a common uniform phase to an interval. Its midpoint gives the conditional mean of each affine slot weight. C++ accumulates float32 policy masses exactly as integers and draws the D anchor from those integer masses. Geometry normally uses double-double arithmetic. When the smallest action has less than 2⁻⁵⁰ of the total mass, it uses 448 fractional bits to resolve narrow intervals anywhere in a caller-supplied order. Logarithmic likelihoods retain the conditional weights even when the joint probability rounds to zero in double precision. The native engine has its own seeded random stream for n ≥ 21.
 
 For D let T be the sorted sampled ranks and c the layout. Write b[a] for the total conditional C weight of rank a. Its joint mass with anchor a is q(T,c) b[a]. Conditional generation draws a uniform quantile inside the supplied action's interval. In a finite table the anchor row and slot are chosen by weighted bin mass. In a chain the remaining transitions are sampled forward and backward from the anchor, using reversibility. In a continuous block the raw weight equals the derivative of the slot position with respect to its phase, so inverting the position gives the size-biased conditional draw.
 
-In distinct mode the sampler adds the first missing ranks as fillers. The returned permutation records the multiplicities and optional random layout using groups of at most 20 ranks. This makes the original observation recoverable from the ordered IDs and keeps tuple queries deterministic. In repeats-allowed mode, the shifted grids rotate the sorted slots to record the layout. D applies the rotation after the anchor. If all slots to be rotated are identical, two positions carry a deterministic zero-weight marker instead. Across the public APIs, `query` uses only the policy, the ordered tuple and the selected mode. [Large-budget implementation](reference/runtime.py)
+In distinct mode the sampler adds the first missing ranks as fillers. The returned permutation records the multiplicities and optional random layout using groups of at most 20 ranks. This makes the original observation recoverable from the ordered IDs and keeps tuple queries deterministic. In repeats-allowed mode, the shifted grids rotate the sorted slots to record the layout. D applies the rotation after the anchor. If all slots to be rotated are identical, two positions carry a deterministic zero-weight marker instead. Across the public APIs, `query` uses only the policy, the ordered tuple and the selected mode. [Native implementation](src/certified_sampler.cpp) · [Independent Python reference](reference/runtime.py)
 
 ## Benchmarks
+
+### Native C and D draws for all budgets
+
+The table measures one D step with repeats allowed and a fresh float32 policy already on the CPU. Each call ranks the actions, draws all n slots and computes their conditional weights. The first two timing columns use the public Python interface, including construction of the returned tuples. The last runs the loop in C++ and writes directly to caller-owned arrays. The speedup compares the two Python columns. The baseline is the previous release, which already used C++ for n ≤ 20. [Baseline revision](https://github.com/libz2003/sampling085/commit/cee3a5b33866ee2676916f2320ba7a7e6e2b3330)
+
+| Slots n | Actions M | Previous via Python (µs) | Native via Python (µs) | Speedup | Direct C++ (µs) |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 100 | 2.43 | 2.38 | 1.02× | 1.10 |
+| 16 | 100 | 4.66 | 4.49 | 1.04× | 2.13 |
+| 21 | 100 | 16,979 | 27.31 | 621.74× | 23.96 |
+| 64 | 128 | 42,503 | 57.27 | 742.20× | 50.75 |
+| 83 | 192 | 184,078 | 419.5 | 438.80× | 410.2 |
+| 139 | 320 | 205,591 | 1,405 | 146.37× | 1,386 |
+| 512 | 1,024 | 80,166 | 526.9 | 152.14× | 479.3 |
+| 1,024 | 2,048 | 27,637 | 215.0 | 128.57× | 126.4 |
+| 4,096 | 8,192 | 77,931 | 769.2 | 101.31× | 415.5 |
+| 100,000 | 100,003 | 893,777 | 17,346 | 51.53× | 8,317 |
+
+With 128 slots and 32 positive actions the sampler can visit every action. That exact-expectation case took 165.5 µs in the previous Python interface, 11.77 µs through the new binding and 0.472 µs directly from C++.
+
+Timings are median microseconds per call over seven interleaved rounds on an Apple M5 Pro, macOS 26.6.2, Apple Clang 21 and Python 3.14.7. Each implementation sees the same seven seeded softmax policies equally often. Handles and their strategy tables are warmed. The CSV also records the first D step, C and D with distinct actions, repeated draws, and selected conditional-first and query measurements. Network inference, environment simulation and PPO updates are outside the timed region. [Full timings](bench/m5-pro-native-large.csv) · [Benchmark driver](bench/large_native.py) · [C++ timing loop](bench/step_timer.cpp)
+
+To reproduce, build the baseline revision in a separate checkout and run the following in this checkout.
+
+```sh
+make bench-step-timer
+python3 bench/large_native.py --baseline /path/to/built-baseline
+```
 
 ### Sampling a policy that is already on the CPU
 
@@ -196,7 +247,7 @@ To reproduce the network benchmarks, export `VECLIB_MAXIMUM_THREADS=1`, `OPENBLA
 
 ## Verification
 
-`make certify` checks the released C tables through 20, every budget through 658, the finite interval cover through 99,999 and the infinite-range slot proof. The transfer above applies those certificates to D and to both repetition settings. `make certify-small` also checks the minimax lower witnesses for four and five slots. `make test` exercises Python and C entry points, exact finite-law comparisons, supplied anchors, queries, distinct draws and extreme action masses.
+`make certify` checks the released C tables through 20, every budget through 658, the finite interval cover through 99,999 and the infinite-range slot proof. It regenerates the embedded data from the reference parameters and checks the released copies byte for byte. The transfer above applies those certificates to D and to both repetition settings. `make certify-small` also checks the minimax lower witnesses for four and five slots. `make test` runs the standalone client and exercises both interfaces, comparisons against the independent Python law, supplied anchors, queries, distinct draws and extreme action masses.
 
 For 9–16 we searched one reflected mixture per budget. The final grid has 126 cells for n=9 and 12n cells for n=10 through 16. [The optional search program](tools/search_c.py) starts with Fisher strata and perturbed candidate rows. A linear program chooses row probabilities under marginal and covariance constraints. Its dual prices new rows and slot weights. [Further refinement](tools/refine_c.py) keeps a simplex basis across iterations, moves sample cells and weights using the linear program's dual prices, and tests newly violated prefix constraints. For n=9, bisecting the central 18 cells provided more locations. Each half has marginal probability one half. The binary half selections are pairwise independent or negatively correlated, so the subdivision starts with the parent variance guarantee. Continuous optimization then adjusts the active rows' probabilities and weights and lets their expected masses determine the grid. [The packing program](tools/pack_c_tables.py) rounds parameters, derives the exact grid from the rounded law, and finds the smallest multiple of 10⁻⁸ satisfying the prefix certificate for that law. These searches provide constructive bounds and do not establish minimax optimality. The following commands run the search for one budget using NumPy, SciPy and CPU PyTorch.
 
@@ -215,4 +266,4 @@ python3 reference/verify_bounds.py --max-scaled 0.85 9 10 11 12 13 14 15 16
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+Sampling085 is licensed under the [MIT License](LICENSE). The bundled fixed-width integer header comes from Christopher Kormanyos's wide-integer v1.01 and carries the Boost Software License 1.0. [Upstream source at the vendored revision](https://github.com/ckormanyos/wide-integer/blob/c725651dd2d97932822daf92337cf634eb56d9fa/math/wide_integer/uintwide_t.h) · [Dependency license](third_party/wide-integer/LICENSE_1_0.txt)

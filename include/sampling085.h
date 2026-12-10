@@ -9,8 +9,7 @@ typedef enum { S85_C = 0, S85_D = 1, S85_C_DISTINCT = 2, S85_D_DISTINCT = 3 } s8
 /* Distinct modes require at least n positive-mass actions in the prepared policy. */
 enum { S85_INSUFFICIENT_SUPPORT = -2 };
 /* Each handle owns its RNG and state. The immutable small-n tables are shared.
-   At n >= 21 a standalone C client starts a local Python worker on first preparation.
-   Deploy build/ alongside reference/. SAMPLING085_PYTHON selects the Python executable.
+   Every budget runs natively with the coefficients embedded in the shared library.
    All array lengths for actions and weights are the n passed to s85_create. */
 s85_sampler *s85_create(int n, uint64_t seed);
 void s85_destroy(s85_sampler *s);

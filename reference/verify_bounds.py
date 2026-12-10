@@ -1,11 +1,15 @@
-"""Verify the seven upper bounds using integers and fractions. Python 3.9+."""
+"""Verify the supplied table bounds using integers and fractions. Python 3.9+."""
 import argparse
 import json
+from decimal import Decimal
 from bisect import bisect_right
 from fractions import Fraction
 from pathlib import Path
 
-DEFAULT = Path(__file__).with_name("strategies.json")
+try:
+    from .branch_sampling import table_path
+except ImportError:
+    from branch_sampling import table_path
 
 
 def require(condition, message):
@@ -102,11 +106,21 @@ def verify(doc, n):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("n", type=int, nargs="*", help="one or more sizes, default 2 through 8")
-    parser.add_argument("--tables", type=Path, default=DEFAULT)
+    parser.add_argument("n", type=int, nargs="*", help="one or more sizes, default all tables")
+    parser.add_argument("--tables", type=Path)
+    parser.add_argument("--max-scaled", type=Fraction, metavar="R",
+                        help="also require size² × the certified bound <= R, using exact arithmetic")
     args = parser.parse_args()
-    data = json.loads(args.tables.read_text(encoding="utf-8"))
-    for size in args.n or range(2, 9):
+    data = json.loads(args.tables.read_text(encoding="utf-8")) if args.tables else None
+    sizes = args.n or (sorted(map(int, data["strategies"])) if data else range(2,21))
+    for size in sizes:
+        if args.tables is None:
+            data = json.loads(table_path(size).read_text(encoding="utf-8"))
         grid_points = verify(data, size)
         bound = data["strategies"][str(size)]["variance_bound"]
-        print(f"n={size}  bound={bound}  knots={grid_points}  PASS", flush=True)
+        scaled = ""
+        if args.max_scaled is not None:
+            require(size**2 * Fraction(bound) <= args.max_scaled,
+                    f"n={size} exceeds the requested scaled bound {args.max_scaled}")
+            scaled = f"  n²U={size**2 * Decimal(bound)}"
+        print(f"n={size}  bound={bound}{scaled}  knots={grid_points}  PASS", flush=True)

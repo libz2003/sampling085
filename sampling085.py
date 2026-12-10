@@ -1,4 +1,4 @@
-"""Thin ctypes wrapper. Build the native library with make before importing."""
+"""Public C and D samplers. Build the finite-table native library with make first."""
 import ctypes as ct
 import operator
 import sys
@@ -52,6 +52,11 @@ class Sampler:
         self.n = operator.index(n)
         if not 1 <= self.n < 2**31 - 1:
             raise ValueError("n is outside the native integer range")
+        self._handle = self._engine = None
+        if self.n > 20:
+            from reference.runtime import LargeSampler
+            self._engine = LargeSampler(self.n, ct.c_uint64(seed).value)
+            return
         self._handle = _lib.s85_create(self.n, seed)
         if not self._handle:
             raise ValueError("cannot allocate or resolve the grid for this n")
@@ -59,6 +64,7 @@ class Sampler:
         self._weights = (ct.c_double*self.n)()
 
     def close(self):
+        self._engine = None
         if getattr(self, "_handle", None):
             _lib.s85_destroy(self._handle)
             self._handle = None
@@ -95,12 +101,18 @@ class Sampler:
                 v = memoryview(array("i", map(operator.index, v.tolist())))
             return (ct.c_int32 * size).from_buffer(v)
         except (ValueError, TypeError, OverflowError) as exc:
+            if self._engine is not None:
+                self._engine.ids = []
             _lib.s85_prepare(self._handle, None, 0)
             raise ValueError("order must be a permutation of the action IDs") from exc
 
     def prepare(self, p, *, order=None):
         """Prepare masses. Optional order lists all action IDs from highest f to lowest."""
         buf = _buffer(p)
+        if self._engine is not None:
+            ids = None if order is None else self._order_buffer(order,len(buf))
+            self._engine.prepare(buf,ids)
+            return self
         if order is None:
             rc = _lib.s85_prepare(self._handle, buf, len(buf))
         else:
@@ -112,6 +124,9 @@ class Sampler:
 
     def step(self, p, mode="C", *, order=None, allow_repeats=None):
         """Prepare and draw. Supply order to use a known target ranking for C or D."""
+        if self.n > 20:
+            self._mode(mode, allow_repeats)
+            return self.prepare(p,order=order).draw(mode,allow_repeats=allow_repeats)
         buf = _buffer(p)
         mode_id = self._mode(mode, allow_repeats)
         if order is None:
@@ -125,6 +140,11 @@ class Sampler:
 
     def draw(self, mode="C", *, allow_repeats=None):
         mode_id = self._mode(mode, allow_repeats)
+        if self.n > 20:
+            if self._engine is None:
+                raise ValueError("closed sampler")
+            a,w = self._engine.draw(mode_id)
+            return tuple(a),tuple(w)
         _check_result(_lib.s85_draw(self._handle, mode_id, self._actions, self._weights),
                       "cannot draw; prepare a valid policy first")
         return tuple(self._actions), tuple(self._weights)
@@ -134,6 +154,11 @@ class Sampler:
         if not 0 <= first < 2**31:
             raise ValueError("first must be a valid positive-mass action")
         mode = self._mode("D", allow_repeats)
+        if self.n > 20:
+            if self._engine is None:
+                raise ValueError("closed sampler")
+            a,w = self._engine.draw(mode,first)
+            return tuple(a),tuple(w)
         draw = _lib.s85_draw_given_first_distinct if mode == 3 else _lib.s85_draw_given_first
         _check_result(draw(self._handle, first, self._actions, self._weights),
                       "first must be a valid positive-mass action")
@@ -145,6 +170,11 @@ class Sampler:
             raise ValueError("invalid action tuple")
         prob = ct.c_double()
         mode_id = self._mode(mode, allow_repeats)
+        if self.n > 20:
+            if self._engine is None:
+                raise ValueError("closed sampler")
+            q,w = self._engine.query(a,mode_id)
+            return q,tuple(w)
         _check_result(_lib.s85_query(self._handle, mode_id, (ct.c_int32*self.n)(*a),
                                      ct.byref(prob), self._weights),
                       "invalid action or unprepared policy")

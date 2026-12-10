@@ -16,7 +16,7 @@ from branch_sampling import Sampler as Reference
 from sampling085 import Sampler
 
 
-def enumerate_law(n, p, order=None):
+def enumerate_law(n, p, order=None, *, include_d=True):
     base = Reference(n, p, order=order)
     laws = [defaultdict(lambda: [F(0)]*(n+1)) for _ in range(2)]
     for c in base.components:
@@ -41,6 +41,8 @@ def enumerate_law(n, p, order=None):
                     csum[0] += prob
                     for t in range(n):
                         csum[t+1] += prob*w[t]
+                    if not include_d:
+                        continue
                     for k in range(n):
                         key = a[k:]+a[:k]
                         dsum = laws[1][key]
@@ -108,7 +110,7 @@ class SamplingTest(unittest.TestCase):
     def test_fraction_reference_on_larger_action_space(self):
         rng=random.Random(521)
         p=[rng.randrange(1,1000) for _ in range(100)]
-        for n in range(2,9):
+        for n in range(2,17):
             r=Reference(n,p)
             with Sampler(n,91) as s:
                 s.prepare(p)
@@ -117,6 +119,80 @@ class SamplingTest(unittest.TestCase):
                     expect,weights=r.tuple_rule(a)
                     self.assertClose(q,expect)
                     for u,v in zip(w,weights):
+                        self.assertClose(u,v)
+
+    def test_certified_c_tables_and_anchored_d(self):
+        p, order, f = [7, 0, 3, 11], [2, 1, 3, 0], [-3, 5, 9, 1]
+        average = sum(w*y for w,y in zip(p,f))/sum(p)
+        variance = sum(w*(y-average)**2 for w,y in zip(p,f))/sum(p)
+        for n in range(9,21):
+            with self.subTest(n=n), Sampler(n, 2913) as s:
+                s.prepare(p, order=order)
+                ref = Reference(n, p, order=order)
+                self.assertEqual(s.bound(), float(ref.variance_bound))
+                self.assertLessEqual(n*n*ref.variance_bound, F(17,20))
+                self.assertLess(s.bound(), sin(pi/(2*n))**2)
+                law = enumerate_law(n, p, order, include_d=False)[0]
+                representation, risk = [0.]*len(p), 0.
+                for a, (q, *numerators) in law.items():
+                    prob, w = s.query(a)
+                    self.assertClose(prob, q)
+                    for label, v, numerator in zip(a, w, numerators):
+                        self.assertClose(v, numerator/q)
+                        representation[label] += prob*v
+                    risk += prob*(sum(f[label]*v for label,v in zip(a,w))-average)**2
+                self.assertLessEqual(risk, s.bound()*variance + 1e-13)
+                self.assertClose(sum(item[0] for item in law.values()), 1)
+                for represented, mass in zip(representation, p):
+                    self.assertClose(represented, mass/sum(p))
+                counts = Counter(s.draw()[0] for _ in range(1500))
+                self.assertFalse(set(counts)-set(law))
+                for a, (q, *_) in law.items():
+                    mu = 1500*float(q)
+                    self.assertLessEqual(abs(counts[a]-mu), 7*(mu+1)**.5)
+                self.assertEqual(s.bound("D"), s.bound("C"))
+                for label in (0,2,3):
+                    a, w = s.draw_given_first(label)
+                    self.assertEqual(a[0], label)
+                    q, posterior = s.query(a, "D")
+                    self.assertGreater(q, 0.)
+                    self.assertEqual(w, posterior)
+                    self.assertAlmostEqual(sum(w), 1)
+                # D's masses follow by rotating each C term and weighting
+                # the rotation by the conditional expected anchor weight.
+                d_mass = defaultdict(float)
+                for a,(q,*numerators) in law.items():
+                    for k,mass in enumerate(numerators):
+                        d_mass[a[k:]+a[:k]] += float(mass)
+                first = [0.]*len(p)
+                risk = 0.
+                for a,expected in d_mass.items():
+                    q,w=s.query(a,"D")
+                    self.assertClose(q,expected)
+                    first[a[0]]+=q
+                    risk+=q*(sum(f[i]*v for i,v in zip(a,w))-average)**2
+                self.assertLessEqual(risk,s.bound("D")*variance+1e-13)
+                for actual,mass in zip(first,p):
+                    self.assertClose(actual, mass/sum(p))
+
+    def test_table_overlap_cache_after_reordering_and_collisions(self):
+        n = 12
+        p = [0.]*260
+        for i, value in ((0, 1.), (256, 3.), (1, 4.), (257, 2.)):
+            p[i] = value
+        with Sampler(n, 34) as s:
+            for order in (None, range(260), range(259, -1, -1), None):
+                if order is not None:
+                    p[256] = 2.**-144
+                ref = Reference(n, p, order=order)
+                s.prepare(p, order=order)
+                for _ in range(3):
+                    a, w = s.draw()
+                    prob, actual = s.query(a)
+                    q, expected = ref.tuple_rule(a)
+                    self.assertClose(prob, q)
+                    self.assertEqual(w, actual)
+                    for u,v in zip(actual,expected):
                         self.assertClose(u,v)
 
     def test_large_float32_sort_and_fused_call(self):
@@ -330,7 +406,12 @@ class KnownOrderTest(unittest.TestCase):
             self.assertEqual(s.draw_given_first(4)[0][0],4)
 
     def test_posterior_when_tuple_probability_underflows(self):
-        ref = Reference(8,[1])
+        for n in (8, 16):
+            with self.subTest(n=n):
+                self.check_underflow(n)
+
+    def check_underflow(self, n):
+        ref = Reference(n,[1])
         component=ref.components[0]
         cells=component.rows[0][1]
         grid=2**18
@@ -344,12 +425,12 @@ class KnownOrderTest(unittest.TestCase):
         masses.append(F(grid-prev,grid))
         order=list(range(len(masses)))
         a=tuple(range(1,len(masses),2))
-        q_ref,w_ref=Reference(8,masses,order=order).tuple_rule(a)
+        q_ref,w_ref=Reference(n,masses,order=order).tuple_rule(a)
         self.assertGreater(q_ref,0)
         self.assertEqual(float(q_ref),0)
-        with Sampler(8,19) as s:
+        with Sampler(n,19) as s:
             s.prepare([float(x) for x in masses],order=order)
-            for mode in ("C","D"):
+            for mode in (("C","D") if n==8 else ("C",)):
                 q,w=s.query(a,mode)
                 self.assertEqual(q,0)
                 self.assertAlmostEqual(sum(w),1.)
@@ -438,51 +519,46 @@ class DistinctTest(unittest.TestCase):
                     mu = 1200 * float(values[0])
                     self.assertLessEqual(abs(counts[a]-mu), 6*(mu+1)**.5)
 
-    def test_distinct_fisher_posterior(self):
-        p = [19, 5, 4, 3, 1, 4, 3, 2, 7, 0, 8]
-        order = [2, 1, 0, 5, 4, 3, 7, 6, 8, 9, 10]
-        support = sum(x > 0 for x in p)
-        intervals, end = {}, 0
-        for i in order:
-            intervals[i] = (end / sum(p), (end+p[i]) / sum(p))
-            end += p[i]
-        n = 9
-        with Sampler(n, 371, allow_repeats=False) as s:
-            s.prepare(p, order=order)
-            for mode in ("C", "D"):
-                slots = n - (mode == "D")
-                edges = [sin(pi*j/(2*slots))**2 for j in range(slots+1)]
-                alpha = s.bound(mode) if mode == "D" else 0.
-                for _ in range(6):
-                    a, w = s.draw(mode)
-                    factors, weights = [], []
-                    for t in range(n):
-                        if mode == "D" and t == 0:
-                            factors.append([(0, p[a[0]]/sum(p))])
-                            weights.append(alpha)
-                            continue
-                        j = t - (mode == "D")
-                        lo, hi = edges[j:j+2]
-                        weights.append((1-alpha)*(hi-lo))
-                        options = []
-                        for k in range(t+1):
-                            left, right = intervals[a[k]]
-                            overlap = min(hi, right) - max(lo, left)
-                            if overlap > 0:
-                                chance = overlap/(hi-lo) / (1 if k == t else support-t)
-                                options.append((k, chance))
-                        factors.append(options)
-                    joint, weighted = 0., [0.]*n
-                    for path in product(*factors):
-                        mass = prod(chance for _, chance in path)
-                        joint += mass
-                        for (k, _), weight in zip(path, weights):
-                            weighted[k] += mass*weight
-                    q, posterior = s.query(a, mode)
-                    self.assertTrue(isclose(q, joint, rel_tol=4e-12))
-                    self.assertEqual(w, posterior)
-                    for actual, value in zip(w, weighted):
-                        self.assertAlmostEqual(actual, value/joint, places=12)
+    def test_distinct_large_tables_against_rational_row_law(self):
+        # With nonuniform masses some cells cross several returned labels.
+        # Sum all raw-label possibilities for a given distinct tuple, row by row.
+        p = [1 + (11*i % 23) for i in range(21)]
+        order = [(4*i) % 21 for i in range(21)]
+        for n,mode in ((9,"C"),(12,"C"),(16,"C"),(17,"C"),(17,"D"),(20,"D")):
+            ref = Reference(n, p, order=order)
+            with self.subTest(n=n), Sampler(n, 293, allow_repeats=False) as s:
+                s.prepare(p, order=order)
+                a, native = s.draw(mode)
+                self.assertEqual(len(set(a)), n)
+                q, numerators = F(0), [F(0)]*n
+                for c in ref.components:
+                    options = []
+                    for lo, hi in zip(c.edges, c.edges[1:]):
+                        options.append([F(max(0, min(hi,ref.intervals[i][1])-max(lo,ref.intervals[i][0])), hi-lo)
+                                        for i in a])
+                    for units, cells, weights in c.rows:
+                        row_mass = F(units*c.mixture_mass, 2*ref.mixture_total*ref.row_total)
+                        for js in (cells, [len(options)-1-j for j in cells]):
+                            for start in range(n if mode=="D" else 1):
+                                mass, post = row_mass * (F(weights[start],ref.weight_total) if mode=="D" else 1), [F(0)]*n
+                                for t,j in enumerate(js[start:]+js[:start]):
+                                    raw = options[j]
+                                    paths = [v / (len(p)-t) for v in raw[:t]]+[raw[t]]
+                                    total = sum(paths)
+                                    mass *= total
+                                    if not mass:
+                                        break
+                                    for k,v in enumerate(paths):
+                                        post[k] += F(weights[(t+start)%n],ref.weight_total)*v/total
+                                if mass:
+                                    q += mass
+                                    for k,v in enumerate(post):
+                                        numerators[k] += mass*v
+                observed, posterior = s.query(a,mode)
+                self.assertTrue(isclose(observed, float(q), rel_tol=5e-12))
+                self.assertEqual(native, posterior)
+                for w, u in zip(posterior, numerators):
+                    self.assertAlmostEqual(w, float(u/q), places=12)
 
     def test_support_switching_all_budgets_and_precision(self):
         with Sampler(3, 8, allow_repeats=False) as s:
@@ -494,7 +570,7 @@ class DistinctTest(unittest.TestCase):
             a, w = s.draw("D", allow_repeats=True)
             self.assertEqual(w, s.query(a, "D", allow_repeats=True)[1])
             self.assertEqual(len(set(s.step([2, 1, 3])[0])), 3)
-        for n in (*range(1, 11), 32, 512):
+        for n in (*range(1, 18), 32, 512):
             p = [4.] + [0.03]*n + [0.]
             with self.subTest(n=n), Sampler(n, 12) as s, Sampler(n, 12) as original:
                 s.prepare(p)

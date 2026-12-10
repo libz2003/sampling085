@@ -8,7 +8,7 @@ Obtain a weighted group of actions from one discrete policy evaluation. The nati
 
 ## Build and run
 
-Dependencies are a C++17 compiler with unsigned 128-bit integer support (Apple Clang, Clang or GCC), Make and Python 3.9+ for compiling the integer tables. The sampler itself needs only the C++ runtime. The Python wrapper uses ctypes. The native benchmark uses Apple Accelerate on macOS, OpenBLAS when available through pkg-config on Linux, and a portable matrix-vector loop otherwise.
+Dependencies are a C++17 compiler with unsigned 128-bit integer support (Apple Clang, Clang or GCC), Make and Python 3.9+. Budgets through 20 run entirely in C++. Starting at 21, the Python API runs the standard-library certified engine in process. Standalone C clients on macOS and Linux use one local Python worker per large-budget handle. Keep the repository's `reference/` directory alongside `build/` when deploying the shared library. The worker uses `python3` on PATH, or the executable named in `SAMPLING085_PYTHON`. The native benchmark uses Apple Accelerate on macOS, OpenBLAS when available through pkg-config on Linux, and a portable matrix-vector loop otherwise.
 
 ```sh
 make
@@ -51,7 +51,9 @@ The sampler setting applies to every budget. A keyword on `step`, `draw`, `draw_
 
 For two slots, let `r` be the original conditional repeat probability given the first action. The new second action follows the original conditional law restricted to a different action. Its original weight is multiplied by `1-r`, and the first action gets the remaining weight. If the original row always repeats, choose uniformly among the other positive-mass actions and give the second slot weight zero.
 
-For three or more slots, scan an original draw in order. Each time an action has already appeared in the output, replace it uniformly from the remaining positive-mass IDs. Every original action is present in the final tuple. The returned weight for each ID is its expected total original weight conditional on that final ordered tuple. A replacement can receive zero weight. For a deterministic function, the resulting estimate is the conditional expectation of the original estimate given the output. This preserves unbiasedness and can only decrease variance for each function, so the existing bounds also apply.
+For 3 through 20 slots, scan an original draw in order. Each time an action has already appeared in the output, replace it uniformly from the remaining positive-mass IDs. Every original action is present in the final tuple. The returned weight for each ID is its expected total original weight conditional on that final ordered tuple. A replacement can receive zero weight. For a deterministic function, the resulting estimate is the conditional expectation of the original estimate given the output. This preserves unbiasedness and can only decrease variance for each function, so the existing bounds also apply.
+
+From 21 slots onward, the sampler retains every contributing action, combines the weights of equal IDs and fills unused slots from the positive support. The final order lets `query` recover the original multiplicities and the selected layout. Fillers receive zero weight. D keeps the sampled or externally supplied anchor first.
 
 Native callers use `S85_C_DISTINCT` or `S85_D_DISTINCT` in the draw, step and query APIs, and `s85_draw_given_first_distinct` for an external first action. An infeasible budget returns `S85_INSUFFICIENT_SUPPORT`.
 
@@ -73,7 +75,7 @@ with Sampler(2, seed=17) as s:
 
 The C entry points are `s85_prepare_ranked` and `s85_step_ranked`. After preparation, the existing draw, query and conditional-first calls use the supplied ranking. Preparing a new policy without `order` restores the default.
 
-**Why the same bounds apply.** Assign consecutive intervals to the labels in the supplied order, giving action i an interval of length p[i]. For U uniform on [0,1), the resulting action has law p. The step function F(U) equal to f(i) on interval i is decreasing whenever the supplied ranking is correct. Its variance is precisely the policy variance of f. The table certificates and the Fisher-strata proof bound the estimator for every decreasing step function on the interval, for every set of cut points. Consequently every upper bound below applies to the ranked interface, even when probability order and value order disagree. The expected weighted mass of each interval equals its length for *any* fixed ranking, which gives unbiasedness for every test function. D's first-action law p also holds for every ranking.
+**Why the same bounds apply.** Assign consecutive intervals to the labels in the supplied order, giving action i an interval of length p[i]. For U uniform on [0,1), the resulting action has law p. The step function F(U) equal to f(i) on interval i is decreasing whenever the supplied ranking is correct. Its variance is precisely the policy variance of f. The table, phase-chain and continuous-grid certificates bound the estimator for every decreasing step function on the interval, for every set of cut points. Consequently every upper bound below applies to the ranked interface, even when probability order and value order disagree. The expected weighted mass of each interval equals its length for *any* fixed ranking, which gives unbiasedness for every test function. D's first-action law p also holds for every ranking.
 
 For p=(0.6,0.3,0.1), f=(2,-1,5) and n=2, summing over all nine ordered action pairs gives variance ratios 0.21582 for ranked C and 0.19178 for ranked D. With the default probability ranking the same two ratios are 0.47141 and 0.45323. IID averaging gives 0.5.
 
@@ -81,25 +83,45 @@ For p=(0.6,0.3,0.1), f=(2,-1,5) and n=2, summing over all nine ordered action pa
 
 The theoretical conditions are unbiasedness for every real function and a variance bound for deterministic functions monotone in the prepared action order. With a known value ranking, `f[order[0]] >= … >= f[order[M-1]]` is sufficient. The estimator has variance at most the listed constant times the policy variance of `f`. The entries are constructive upper bounds. The coefficient of the 0.85 sampling family depends on the slot count.
 
-| Slots | C upper bound | D upper bound |
-|---:|---:|---:|
-| 1 | 1 | 1 |
-| 2 | 0.2386906 | 0.2386906 |
-| 3 | 0.0990764 | 0.0990764 |
-| 4 | 0.0542140 | 0.0542140 |
-| 5 | 0.0343821 | 0.0343821 |
-| 6 | 0.0237865 | 0.0237865 |
-| 7 | 0.0174153 | 0.0174153 |
-| 8 | 0.0135876 | 0.0135876 |
-| 9 and above | `b(n)` | `b(n-1)/(1+b(n-1))` |
+**For every integer n ≥ 6 the published C and D samplers, in both repetition modes, satisfy**
 
-Here `b(k) = sin²(π/(2k))`. The equal upper bounds in the table follow from a construction with nonnegative weights. Equality of the two minimax constants in every dimension is a separate question.
+$$
+\operatorname{Var}\!\left(\sum_{j=1}^n W_j f(A_j)\right)
+\le \frac{17}{20n^2}\operatorname{Var}_p(f).
+$$
 
-### How C and D work for 2–8 slots
+| Slots | Certified upper bound on n² times the variance ratio, for C and D | Strategy |
+|---:|---:|---|
+| 1 | 1 | One policy draw |
+| 2, 3 | 0.9547624, 0.8916876 | Finite tables |
+| 4, 5 | 0.867424, 0.8595525 | Finite tables |
+| 6, 7, 8 | 0.84949704, 0.84922194, 0.84954176 | Optimized finite tables |
+| 9–16 | 0.849332 | Reflected finite tables |
+| 17–20 | 0.84962433 | Reflected finite tables |
+| 21–58 | 0.849857 | Adjacent-bin tables |
+| 59–82 | 0.849900 | Adjacent-bin tables with a corrected covariance certificate |
+| 83–138 | 0.849800 | Phase chains with joint tail tables |
+| 139–658 | 0.85 | Finite phase chains |
+| 659–99,999 | 0.85 | Shifted phase grids |
+| ≥100,000 | 0.85 | Quartic construction |
+
+`bound(mode)` returns the variance-ratio bound before multiplication by n². The lower witness at five slots gives 25 C₅ > 0.85045, so six is the smallest starting budget for a uniform 0.85 guarantee. [Small-budget proofs](reference/small_budget.md) · [21–138 certificates](reference/gap.md) · [Finite chains](reference/phase_chain.md) · [Shifted grids](reference/phase_grid.md) · [Infinite-range proof](reference/large_budget.md)
+
+### Why the same certificate applies to D
+
+Given a C draw with nonnegative weights summing to one, pick slot J with conditional probability W[J] and move its action to the front. For every action a,
+
+$$
+\Pr(A_J=a)=\mathbb E\!\left[\sum_j W_j\mathbf 1_{A_j=a}\right]=p_a.
+$$
+
+Moving the weights with their slots preserves the estimate on each draw. Taking its conditional expectation given the visible result preserves its mean and can only decrease its variance. For an external first action, the implementation samples from this same size-biased joint law conditional on that action. Replacing repeated labels while retaining the corresponding total weights gives the same guarantee in distinct mode whenever at least n actions have positive mass.
+
+### Finite tables for C and D (2–20)
 
 The integer parameters and the original arbitrary-precision Python reference for the C strategy are under [reference](reference/). Each mixture component picks a row and its reflection. A row has one cell and one positive weight per slot, with weights summing to one. Jitter is uniform and independent inside the selected cells. Action intervals in the chosen order turn jitters into labels. Cell lengths are the expected total weight assigned to those cells. As a result, each component reproduces the target probability measure in expectation. The returned slot weights are the conditional mean of the row weights given all the output labels.
 
-For D, start with the same latent row and samples. Choose a slot K with probabilities equal to its row weights and rotate the tuple cyclically until K is first. The rotated raw estimate is the same scalar on every realization. For every label i, the probability of selecting i as the first equals its expected total raw weight, which is p[i]. Conditional expectation given the rotated labels preserves unbiasedness and can only reduce variance. This proves the stated D upper bound for each n.
+For D with 2–20 slots, start with the same latent row and samples. Choose a slot K with probabilities equal to its row weights and rotate the tuple cyclically until K is first. The rotated raw estimate is the same scalar on every realization. For every label i, the probability of selecting i as the first equals its expected total raw weight, which is p[i]. Conditional expectation given the rotated labels preserves unbiasedness and can only reduce variance. This proves the stated D upper bound for these budgets.
 
 In the implementation D can sample the first label before the other actions. The weighted anchor position is uniform in each mixture component. Draw a uniform anchor position on the unit interval (or within the supplied first action's CDF interval), locate its cell, and choose a row-slot entry in that cell with probability proportional to row probability times slot weight. Draw the other positions and rotate the slots. This factorization also works when multiple slots return the same action.
 
@@ -108,25 +130,61 @@ For an output tuple a, a row r and rotation k contribute probability proportiona
 ### Indexing and numerical arithmetic
 
 - **Two slots.** Each mixture component stores rectangular prefix sums of grid-cell masses. C uses mass and first weighted mass. D uses the size-biased, rotated mass and the corresponding first weighted mass, including the squared anchor weights. Prefix sums and their rectangular differences use unsigned 128-bit integers. Only covered rectangles are converted to double. Two action intervals have at most nine rectangular overlap pieces.
-- **Three to eight slots.** Each slot has an index from a grid cell to the rows containing it. Find each label's consecutive range of overlapping cells and enumerate the shortest candidate list. Check other slots only in these rows. D sums over cyclic rotations. Storage grows with the parameter rows and slots. There is no dense n-dimensional tensor or table over action tuples.
+- **Table lookup for three or more slots.** Each slot has an index from a grid cell to the rows containing it. Find each label's consecutive range of overlapping cells and enumerate the shortest candidate list. Check other slots only in these rows. Table-based D sums over cyclic rotations. For C with 9–20 slots, repeated draws on one prepared policy reuse label-to-cell overlaps. Distinct draws index which previously emitted labels overlap each cell to skip impossible rows. Storage grows with the parameter rows and slots. There is no dense n-dimensional tensor or table over action tuples.
 - **A changed policy.** A supplied permutation is validated and traversed in O(M). The default constructs the order by sorting positive actions. Smaller policies use comparison sorting on packed keys. At 64 or more positive actions, a stable radix sort uses up to four byte passes on the float32 keys, giving O(M) preparation time for large policies. Jitter-to-action lookup is logarithmic. The higher-dimensional candidate lists cost more when an action covers many cells. A concentrated policy can therefore take longer for the same M.
 - **Precision.** The mathematical certificate uses rational arithmetic. The default builds the CDF from the low-probability end in double precision. A supplied order can place a float32 subnormal mass between two large intervals. When double endpoints would give an inaccurate interval width, the ranked path constructs a common integer lattice for the policy and the grid, samples integer positions, and converts interval differences to double for posterior weights. Scaled accumulation retains the conditional weights even when a possible tuple’s joint probability rounds to zero. Slot weights and reported probabilities are floating-point outputs. A dense action domain or additional stochastic rollout noise requires separate analysis to relate these bounds to returns.
 
-### General n
+### Large-budget draws, probabilities and weights
 
-For C, split the unit interval at `t[j] = sin²(π j/(2n))`. Sample one uniform position independently per stratum and use its length as the weight. Each term integrates its stratum without bias. For two prefix indicators with cut points s <= t in the same stratum [l,r], their estimator covariance is (s-l)(r-t). Different strata have zero covariance. The largest ratio to s(1-t) on this stratum is sin²(arcsin(sqrt(r))-arcsin(sqrt(l))). The equal-angle construction gives b(n). A sorted monotone function is a constant plus a nonnegative linear combination of prefix indicators, so the covariance bound gives the variance bound for the full function.
+When n ≥ 21 and the positive support fits in the budget, the sampler visits every positive action and gives it total weight p[a]. Every draw then returns the exact policy expectation for every deterministic function. D chooses its first action from p. Surplus slots are filled with repeated visits in repeats-allowed mode.
 
-For D with n >= 9, sample the first label from p. Draw the remaining n-1 slots independently of it using the C stratification with n-1 strata. Put alpha = b(n-1)/(1+b(n-1)) on the first slot and multiply the stratum weights by 1-alpha. Independence bounds the risk by alpha²+(1-alpha)² b(n-1) = alpha. Both general implementations have O(n) grid and output storage, O(n log M) draw time after policy preparation and O(1/n²) worst-case variance for the ordered class. A single-slot call samples p with unit weight.
+When the support exceeds the budget, sampling uses the indicated certified law. For 21–82, a label likelihood is the product of its slot overlaps within a row, summed over rows. For 83–658, forward and backward messages condition the transition and end weights on the labels. For continuous phase blocks, the labels restrict a common uniform phase to an interval. Its midpoint gives the conditional mean of each affine slot weight. Positive float32 masses are read exactly, including subnormals in the interior of a caller-supplied order. The joint probability returned in double precision can underflow while the conditional weights remain informative.
+
+For D let T be the sorted sampled ranks and c the layout. Write b[a] for the total conditional C weight of rank a. Its joint mass with anchor a is q(T,c) b[a]. Conditional generation draws a uniform quantile inside the supplied action's interval. In a finite table the anchor row and slot are chosen by weighted bin mass. In a chain the remaining transitions are sampled forward and backward from the anchor, using reversibility. In a continuous block the raw weight equals the derivative of the slot position with respect to its phase, so inverting the position gives the size-biased conditional draw.
+
+In distinct mode the sampler adds the first missing ranks as fillers. The returned permutation records the multiplicities and optional random layout using groups of at most 20 ranks. This makes the original observation recoverable from the ordered IDs and keeps tuple queries deterministic. In repeats-allowed mode, the shifted grids rotate the sorted slots to record the layout. D applies the rotation after the anchor. If all slots to be rotated are identical, two positions carry a deterministic zero-weight marker instead. Across the public APIs, `query` uses only the policy, the ordered tuple and the selected mode. [Large-budget implementation](reference/runtime.py)
 
 ## Benchmarks
 
+### Sampling a policy that is already on the CPU
+
+[Paired C sampler timings for 9–16 slots (CSV)](bench/m5-pro-c9-16-sampler.csv) compare the current tables with the Fisher implementation in commit `c1e0f59`. Each call returns all action IDs and conditional weights. For each action count (16, 100, or 1,000), the benchmark uses 1,024 float32 softmax policies from seeded independent standard normal logits. A `draw` round repeatedly samples the same prepared policy. A `step` round cycles through the vectors, including probability ranking, preparation and sampling. The CSV separates both repetition settings and gives median and quartiles of batch times per call. Each library's first handle creation for each budget is timed once before warmup. Model inference, Python and environment simulation are outside these timings.
+
+```sh
+make bench-sampler
+# Build c1e0f59 separately, then supply both library paths in the same process.
+./build/benchmark_sampler --library ./build/libsampling085.dylib \
+    --baseline /path/to/baseline/build/libsampling085.dylib --actions 100 --steps 5000 --rounds 11
+```
+
+On Linux use `.so` for the shared libraries. Both versions see the same policy sequence and are interleaved across rounds. Concentrated policies, different action counts, and small batches can give different timings.
+
+The table shows median microseconds per group of n actions on the M5 Pro at M=100, with 5,000 calls per round and 11 rounds.
+
+| n | New draw, fixed policy | Old step, fresh policy | New step, fresh policy | New distinct step, fresh policy |
+|---:|---:|---:|---:|---:|
+| 9 | 0.352 | 0.968 | 1.364 | 1.880 |
+| 10 | 0.406 | 0.980 | 1.437 | 2.085 |
+| 11 | 0.427 | 0.990 | 1.480 | 2.180 |
+| 12 | 0.484 | 0.998 | 1.618 | 2.389 |
+| 13 | 0.544 | 1.009 | 1.755 | 2.609 |
+| 14 | 0.571 | 1.024 | 1.858 | 2.743 |
+| 15 | 0.640 | 1.034 | 1.934 | 2.914 |
+| 16 | 0.654 | 1.048 | 1.956 | 3.093 |
+
+The first creation of a handle for each new budget took 34–69 µs in this process. The process shares that budget’s table across subsequent handles. The ordinary draw and step columns allow repeated actions.
+
+[A second paired run at M=100](bench/m5-pro-c9-16-transition.csv) compares these tables directly with the previous optimized C tables (coefficients 0.8519–0.8700). In this run a fresh-policy step allowing repeats took 1.38–1.96 µs with the 0.85 tables. Compared budget by budget, n=9 took 2.9% less time and n=10–16 took 5.0%–13.1% more. The exact [previous table file](bench/baselines/c9-16-before-085.json.gz) is kept for reproducing this comparison. To build that baseline, decompress the file as `reference/strategies.json` in a separate copy of this source tree and run `make` there.
+
+### Sampling after a policy-network forward pass
+
 Each step evaluates a fresh state, runs one float32 MLP and softmax, then returns the requested action(s). **One** samples one action, **IID** samples n independent actions with replacement from the same forward pass, and **C/D** prepare the new policy and return all n label-only weights. The MLP-only measurement is also recorded. Timing starts with a CPU observation and ends when the policy step has produced host action labels and, for C/D, their weights.
 
-The default architecture is 64 inputs, two hidden layers of width 128 with ReLU, and 100 output actions. The timed path uses batch one, CPU, fixed model parameters, a deterministic stream of 1,024 different observations, and warmed strategy tables. Methods rotate measurement order between rounds. Every CSV reports the median, 25th and 75th percentiles of round-average time per **state**, in microseconds.
+The recorded D timings for n ≥ 9 used the earlier Fisher rule. The default architecture is 64 inputs, two hidden layers of width 128 with ReLU, and 100 output actions. The timed path uses batch one, CPU, fixed model parameters, a deterministic stream of 1,024 different observations, and warmed strategy tables. Methods rotate measurement order between rounds. Every CSV reports the median, 25th and 75th percentiles of round-average time per **state**, in microseconds.
 
-- [Native MLP, M=100](bench/m5-pro-native.csv), [M=16](bench/m5-pro-m16.csv), [M=1000](bench/m5-pro-m1000.csv). The native baseline builds a CDF in the input order. The native samplers also perform the probability ranking needed by the variance strategy.
-- [PyTorch MLP, M=100](bench/m5-pro-torch.csv). The ordinary method uses torch.multinomial with replacement and converts its labels to a Python list. C and D expose the CPU policy buffer to the native sampler and return Python action and weight tuples. The native and Torch runners use the same architecture and independently seeded weights.
-- Recorded host: MacBook Pro, Apple M5 Pro, macOS 26.6.2, Apple Clang 21, Accelerate. PyTorch 2.13.0. The host benchmark runs request one CPU thread.
+- [Native MLP with the new C tables, M=100, n=9–16](bench/m5-pro-c9-16-mlp.csv). Earlier [native MLP, M=100](bench/m5-pro-native.csv), [M=16](bench/m5-pro-m16.csv), and [M=1000](bench/m5-pro-m1000.csv) runs predate the extended tables. In particular, their n=16 C entry used Fisher stratification. The native baseline builds a CDF in the input order. The native samplers also perform the probability ranking needed by the variance strategy.
+- [PyTorch MLP with the new C tables, M=100, n=9–16](bench/m5-pro-c9-16-torch.csv). The [earlier PyTorch run](bench/m5-pro-torch.csv) used Fisher stratification for C at n=16. The ordinary method uses torch.multinomial with replacement and converts its labels to a Python list. C and D expose the CPU policy buffer to the native sampler and return Python action and weight tuples. The native and Torch runners use the same architecture and independently seeded weights.
+- The recorded host was a MacBook Pro with Apple M5 Pro, macOS 26.6.2, Apple Clang 21 and Accelerate. The 9–16 run used PyTorch 2.15.0 and the earlier run used 2.13.0. The benchmarks request one CPU thread.
 
 ```sh
 make bench
@@ -134,11 +192,26 @@ make bench
 python bench/torch_policy.py --actions 100 --n 4
 ```
 
-To reproduce the committed measurements, export `VECLIB_MAXIMUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1`. For M=100 use budgets 2 through 8 plus 16 and 32. Pass `--steps 4000 --rounds 13` to the native program and `--steps 900 --rounds 11` to the PyTorch runner. The M=16 and M=1000 native runs use the default budgets 2 through 8, with 1,800 steps / 7 rounds and 1,100 steps / 7 rounds respectively.
+To reproduce the network benchmarks, export `VECLIB_MAXIMUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1`. Pass `--steps 4000 --rounds 13` to the native program and `--steps 900 --rounds 11` to the PyTorch runner. Append one `--n` argument per budget, 9 through 16 for the new runs. The earlier M=100 runs covered 2 through 8 plus 16 and 32. The earlier M=16 and M=1000 native runs covered 2 through 8, with 1,800 steps / 7 rounds and 1,100 steps / 7 rounds respectively.
 
 ## Verification
 
-`make certify` verifies all seven parameter tables with integer and rational arithmetic. `make test` checks the compiled C and D tuple probabilities and every conditional slot weight against independent rational enumeration of every tuple on a three-action policy at each n=2..8. It also checks the D first marginal, the conditional generator given an external first action, unbiased label masses, general budgets, ties, zero masses, float32 subnormal tails and sampler reuse. The ranked tests additionally enumerate tuples for scrambled value order, exercise equal probabilities with distinct values, and check tiny interior actions and representable posteriors for joint probabilities below the double range.
+`make certify` checks the released C tables through 20, every budget through 658, the finite interval cover through 99,999 and the infinite-range slot proof. The transfer above applies those certificates to D and to both repetition settings. `make certify-small` also checks the minimax lower witnesses for four and five slots. `make test` exercises Python and C entry points, exact finite-law comparisons, supplied anchors, queries, distinct draws and extreme action masses.
+
+For 9–16 we searched one reflected mixture per budget. The final grid has 126 cells for n=9 and 12n cells for n=10 through 16. [The optional search program](tools/search_c.py) starts with Fisher strata and perturbed candidate rows. A linear program chooses row probabilities under marginal and covariance constraints. Its dual prices new rows and slot weights. [Further refinement](tools/refine_c.py) keeps a simplex basis across iterations, moves sample cells and weights using the linear program's dual prices, and tests newly violated prefix constraints. For n=9, bisecting the central 18 cells provided more locations. Each half has marginal probability one half. The binary half selections are pairwise independent or negatively correlated, so the subdivision starts with the parent variance guarantee. Continuous optimization then adjusts the active rows' probabilities and weights and lets their expected masses determine the grid. [The packing program](tools/pack_c_tables.py) rounds parameters, derives the exact grid from the rounded law, and finds the smallest multiple of 10⁻⁸ satisfying the prefix certificate for that law. These searches provide constructive bounds and do not establish minimax optimality. The following commands run the search for one budget using NumPy, SciPy and CPU PyTorch.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1
+python tools/refine_c.py 12 --seed bench/baselines/c9-16-before-085.json.gz --target .8499 --polish --out /tmp/refined-12.npz
+python tools/pack_c_tables.py /tmp/refined-12.npz --out /tmp/c-strategies.json
+python reference/verify_bounds.py --tables /tmp/c-strategies.json --max-scaled 0.85 12
+```
+
+The refinement stage uses HiGHS (via highspy or the interface bundled with SciPy 1.18). For n=9 the option `--split-center` refines the central cells of the input law. Search results can depend on the initial rows and solver version. Verifying the distributed result only requires Python's standard library.
+
+```sh
+python3 reference/verify_bounds.py --max-scaled 0.85 9 10 11 12 13 14 15 16
+```
 
 ## License
 

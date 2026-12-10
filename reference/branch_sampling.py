@@ -1,4 +1,4 @@
-"""Explicit unbiased n-action sampling for n=2,...,8. Python 3.9+, standard library."""
+"""Exact C sampler for the budgets in strategies.json. Python 3.9+, standard library."""
 import json
 import math
 import operator
@@ -12,6 +12,12 @@ from pathlib import Path
 DEFAULT_TABLES = Path(__file__).with_name("strategies.json")
 
 
+def table_path(n):
+    name = ("small_budget_upper.json" if 6 <= n <= 8 else
+            "phase_small_tables.json" if 17 <= n <= 20 else DEFAULT_TABLES.name)
+    return DEFAULT_TABLES.with_name(name)
+
+
 @dataclass
 class Component:
     mixture_mass: int
@@ -23,13 +29,16 @@ class Component:
 class Sampler:
     """Action labels are original zero-based indices. Relative masses may be rational or decimal."""
 
-    def __init__(self, n, p, tables=DEFAULT_TABLES, *, order=None):
+    def __init__(self, n, p, tables=None, *, order=None):
         masses = [Fraction(str(value)) for value in p]
         total = sum(masses)
         if not masses or min(masses) < 0 or total <= 0:
             raise ValueError("Supply nonnegative masses with positive total.")
-        if n not in range(2, 9):
-            raise ValueError("Available sizes are n=2 through 8.")
+        if tables is None:
+            tables = table_path(n)
+        data = json.loads(Path(tables).read_text(encoding="utf-8"))
+        if str(n) not in data["strategies"]:
+            raise ValueError(f"No C table for n={n}.")
         self.n = n
         if order is None:
             self.order = sorted(range(len(masses)), key=lambda i: (-masses[i], i))
@@ -38,7 +47,6 @@ class Sampler:
             if sorted(self.order) != list(range(len(masses))):
                 raise ValueError("order must be a permutation of the action IDs")
         probabilities = [masses[i] / total for i in self.order]
-        data = json.loads(Path(tables).read_text(encoding="utf-8"))
         strategy = data["strategies"][str(n)]
         self.variance_bound = Fraction(strategy["variance_bound"])
         self.mixture_total = data["mixture_total"]
